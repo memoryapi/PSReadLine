@@ -1,4 +1,4 @@
-﻿/********************************************************************++
+/********************************************************************++
 Copyright (c) Microsoft Corporation.  All rights reserved.
 --********************************************************************/
 
@@ -87,6 +87,7 @@ namespace Microsoft.PowerShell
         public const ConsoleColor DefaultOperatorColor  = ConsoleColor.DarkGray;
         public const ConsoleColor DefaultVariableColor  = ConsoleColor.Green;
         public const ConsoleColor DefaultCommandColor   = ConsoleColor.Yellow;
+        public const ConsoleColor DefaultInvalidCommandColor = ConsoleColor.Red;
         public const ConsoleColor DefaultParameterColor = ConsoleColor.DarkGray;
         public const ConsoleColor DefaultTypeColor      = ConsoleColor.Gray;
         public const ConsoleColor DefaultNumberColor    = ConsoleColor.White;
@@ -462,6 +463,12 @@ namespace Microsoft.PowerShell
             set => _commandColor = VTColorUtils.AsEscapeSequence(value);
         }
 
+        public object InvalidCommandColor
+        {
+            get => _invalidCommandColor;
+            set => _invalidCommandColor = VTColorUtils.AsEscapeSequence(value);
+        }
+
         public object ParameterColor
         {
             get => _parameterColor;
@@ -539,6 +546,7 @@ namespace Microsoft.PowerShell
         internal string _operatorColor;
         internal string _variableColor;
         internal string _commandColor;
+        internal string _invalidCommandColor;
         internal string _parameterColor;
         internal string _typeColor;
         internal string _numberColor;
@@ -561,6 +569,7 @@ namespace Microsoft.PowerShell
             OperatorColor     = DefaultOperatorColor;
             VariableColor     = DefaultVariableColor;
             CommandColor      = DefaultCommandColor;
+            InvalidCommandColor = DefaultInvalidCommandColor;
             ParameterColor    = DefaultParameterColor;
             TypeColor         = DefaultTypeColor;
             NumberColor       = DefaultNumberColor;
@@ -602,6 +611,7 @@ namespace Microsoft.PowerShell
                         {"Operator", (o, v) => o.OperatorColor = v},
                         {"Variable", (o, v) => o.VariableColor = v},
                         {"Command", (o, v) => o.CommandColor = v},
+                        {"InvalidCommand", (o, v) => o.InvalidCommandColor = v},
                         {"Parameter", (o, v) => o.ParameterColor = v},
                         {"Type", (o, v) => o.TypeColor = v},
                         {"Number", (o, v) => o.NumberColor = v},

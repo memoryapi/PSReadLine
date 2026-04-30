@@ -1,4 +1,4 @@
-﻿/********************************************************************++
+/********************************************************************++
 Copyright (c) Microsoft Corporation.  All rights reserved.
 --********************************************************************/
 
@@ -390,6 +390,7 @@ namespace Microsoft.PowerShell
 
             _console.Write("\n");
             _inputAccepted = true;
+            s_validCommandCache.Clear();
             return true;
         }
 
