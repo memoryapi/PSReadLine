@@ -1,4 +1,4 @@
-﻿/********************************************************************++
+/********************************************************************++
 Copyright (c) Microsoft Corporation.  All rights reserved.
 --********************************************************************/
 
@@ -33,6 +33,10 @@ namespace Microsoft.PowerShell
             if (options._historySearchCursorMovesToEnd.HasValue)
             {
                 Options.HistorySearchCursorMovesToEnd = options.HistorySearchCursorMovesToEnd;
+            }
+            if (options._historySearchFuzzy.HasValue)
+            {
+                Options.HistorySearchFuzzy = options.HistorySearchFuzzy;
             }
             if (options._addToHistoryHandlerSpecified)
             {

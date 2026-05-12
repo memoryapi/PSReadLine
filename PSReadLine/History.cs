@@ -1,4 +1,4 @@
-﻿/********************************************************************++
+/********************************************************************++
 Copyright (c) Microsoft Corporation.  All rights reserved.
 --********************************************************************/
 
@@ -1013,8 +1013,13 @@ namespace Microsoft.PowerShell
                 }
 
                 var line = _history[newHistoryIndex].CommandLine;
-                if (line.StartsWith(_searchHistoryPrefix, Options.HistoryStringComparison))
+                int matchIndex = Options.HistorySearchFuzzy
+                    ? line.IndexOf(_searchHistoryPrefix, Options.HistoryStringComparison)
+                    : (line.StartsWith(_searchHistoryPrefix, Options.HistoryStringComparison) ? 0 : -1);
+
+                if (matchIndex >= 0)
                 {
+                    _emphasisStart = matchIndex;
                     if (Options.HistoryNoDuplicates)
                     {
                         if (!_hashedHistory.TryGetValue(line, out var index))
@@ -1038,7 +1043,7 @@ namespace Microsoft.PowerShell
             {
                 // Set '_current' back to where it was when starting the first search, because
                 // it might be changed during the rendering of the last matching history command.
-                _current = _emphasisLength;
+                _current = Options.HistorySearchFuzzy ? _emphasisStart + _emphasisLength : _emphasisLength;
                 _currentHistoryIndex = newHistoryIndex;
                 var moveCursor = InViCommandMode()
                     ? HistoryMoveCursor.ToBeginning

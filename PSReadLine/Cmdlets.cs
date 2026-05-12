@@ -124,6 +124,7 @@ namespace Microsoft.PowerShell
         /// for either behavior.
         /// </summary>
         public const bool DefaultHistorySearchCursorMovesToEnd = false;
+        public const bool DefaultHistorySearchFuzzy = false;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -206,6 +207,7 @@ namespace Microsoft.PowerShell
             HistoryNoDuplicates = DefaultHistoryNoDuplicates;
             MaximumKillRingCount = DefaultMaximumKillRingCount;
             HistorySearchCursorMovesToEnd = DefaultHistorySearchCursorMovesToEnd;
+            HistorySearchFuzzy = DefaultHistorySearchFuzzy;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
             DingTone = DefaultDingTone;
@@ -344,6 +346,7 @@ namespace Microsoft.PowerShell
         public int MaximumHistoryCount { get; set; }
         public int MaximumKillRingCount { get; set; }
         public bool HistorySearchCursorMovesToEnd { get; set; }
+        public bool HistorySearchFuzzy { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -708,6 +711,14 @@ namespace Microsoft.PowerShell
             set => _historySearchCursorMovesToEnd = value;
         }
         internal SwitchParameter? _historySearchCursorMovesToEnd;
+
+        [Parameter]
+        public SwitchParameter HistorySearchFuzzy
+        {
+            get => _historySearchFuzzy.GetValueOrDefault();
+            set => _historySearchFuzzy = value;
+        }
+        internal SwitchParameter? _historySearchFuzzy;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]
