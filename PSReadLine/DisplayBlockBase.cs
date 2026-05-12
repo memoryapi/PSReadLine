@@ -30,6 +30,11 @@ namespace Microsoft.PowerShell
                     Top -= scrollCnt;
                     _singleton._initialY -= scrollCnt;
                     _savedCursorTop -= scrollCnt;
+
+                    // Clamp to prevent negative positions after heavy scrolling
+                    if (Top < 0) Top = 0;
+                    if (_singleton._initialY < 0) _singleton._initialY = 0;
+                    if (_savedCursorTop < 0) _savedCursorTop = 0;
                 }
             }
 
@@ -42,6 +47,11 @@ namespace Microsoft.PowerShell
                     Top -= scrollCnt;
                     _singleton._initialY -= scrollCnt;
                     _savedCursorTop -= scrollCnt;
+
+                    // Clamp to prevent negative positions after heavy scrolling
+                    if (Top < 0) Top = 0;
+                    if (_singleton._initialY < 0) _singleton._initialY = 0;
+                    if (_savedCursorTop < 0) _savedCursorTop = 0;
                 }
             }
 
@@ -83,7 +93,13 @@ namespace Microsoft.PowerShell
                 _savedCursorTop = console.CursorTop;
             }
 
-            public void RestoreCursor() => Singleton._console.SetCursorPosition(_savedCursorLeft, _savedCursorTop);
+            public void RestoreCursor()
+            {
+                IConsole console = Singleton._console;
+                int top = Math.Max(0, Math.Min(_savedCursorTop, console.BufferHeight - 1));
+                int left = Math.Max(0, Math.Min(_savedCursorLeft, console.BufferWidth - 1));
+                console.SetCursorPosition(left, top);
+            }
         }
     }
 }
