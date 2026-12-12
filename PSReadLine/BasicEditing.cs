@@ -390,7 +390,7 @@ namespace Microsoft.PowerShell
 
             _console.Write("\n");
             _inputAccepted = true;
-            s_validCommandCache.Clear();
+            _commandValidator?.OnAcceptLine();
             return true;
         }
 
@@ -496,10 +496,10 @@ namespace Microsoft.PowerShell
 
                 // Are we importing a module or being tricky with Invoke-Expression?  Let those through.
                 var candidateCommand = cmdAst.GetCommandName();
-                if (candidateCommand.Equals("Import-Module", StringComparison.OrdinalIgnoreCase)
-                    || candidateCommand.Equals("ipmo", StringComparison.OrdinalIgnoreCase)
-                    || candidateCommand.Equals("Invoke-Expression", StringComparison.OrdinalIgnoreCase)
-                    || candidateCommand.Equals("iex", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(candidateCommand, "Import-Module", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(candidateCommand, "ipmo", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(candidateCommand, "Invoke-Expression", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(candidateCommand, "iex", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
