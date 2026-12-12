@@ -38,6 +38,10 @@ namespace Microsoft.PowerShell
             {
                 Options.HistorySearchFuzzy = options.HistorySearchFuzzy;
             }
+            if (options._underlineValidPaths.HasValue)
+            {
+                Options.UnderlineValidPaths = options.UnderlineValidPaths;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;

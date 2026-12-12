@@ -471,9 +471,9 @@ namespace Microsoft.PowerShell
             {
                 if (charToRender == '\n')
                 {
-                    if (inSelectedRegion)
+                    if (inSelectedRegion || !string.IsNullOrEmpty(activeColor))
                     {
-                        // Turn off inverse before end of line, turn on after continuation prompt
+                        // Reset SGR attributes (inverse/underline/color) before moving to the next line
                         _consoleBufferLines[currentLogicalLine].Append(VTColorUtils.AnsiReset);
                     }
 
@@ -626,7 +626,7 @@ namespace Microsoft.PowerShell
                 RenderOneChar(charToRender, toEmphasize);
             }
 
-            if (inSelectedRegion)
+            if (inSelectedRegion || !string.IsNullOrEmpty(activeColor))
             {
                 _consoleBufferLines[currentLogicalLine].Append(VTColorUtils.AnsiReset);
                 inSelectedRegion = false;
@@ -912,6 +912,7 @@ namespace Microsoft.PowerShell
             {
                 if (!object.ReferenceEquals(newColor, activeColor))
                 {
+                    _console.Write(VTColorUtils.AnsiReset);
                     _console.Write(newColor);
                     activeColor = newColor;
                 }
@@ -1119,12 +1120,37 @@ namespace Microsoft.PowerShell
             _waitingToRender = false;
         }
 
+        private Dictionary<string, string> _underlinedColorCache;
+
+        private string GetUnderlinedColor(string baseColor)
+        {
+            if (string.IsNullOrEmpty(baseColor))
+            {
+                return "\x1b[4m";
+            }
+
+            _underlinedColorCache ??= new Dictionary<string, string>(4, StringComparer.Ordinal);
+            if (!_underlinedColorCache.TryGetValue(baseColor, out string underlined))
+            {
+                underlined = baseColor + "\x1b[4m";
+                _underlinedColorCache[baseColor] = underlined;
+            }
+            return underlined;
+        }
+
         private string GetTokenColor(Token token)
         {
             if ((token.TokenFlags & TokenFlags.CommandName) != 0)
             {
                 if (_commandValidator == null || _commandValidator.IsCommandValid(token, _engineIntrinsics, _ast, UnresolvedCommandCouldSucceed))
                 {
+                    if (_options.UnderlineValidPaths &&
+                        _engineIntrinsics != null &&
+                        _commandValidator != null &&
+                        CommandValidator.IsFileSystemPathCommand(CommandValidator.GetUnquotedTokenText(token)))
+                    {
+                        return GetUnderlinedColor(_options._commandColor);
+                    }
                     return _options._commandColor;
                 }
                 return _options._invalidCommandColor;
@@ -1145,6 +1171,14 @@ namespace Microsoft.PowerShell
 
             case TokenKind.StringExpandable:
             case TokenKind.StringLiteral:
+                if (_options.UnderlineValidPaths &&
+                    _commandValidator != null &&
+                    _commandValidator.IsExistingPath(token, _engineIntrinsics))
+                {
+                    return GetUnderlinedColor(_options._stringColor);
+                }
+                return _options._stringColor;
+
             case TokenKind.HereStringExpandable:
             case TokenKind.HereStringLiteral:
                 return _options._stringColor;
@@ -1171,6 +1205,14 @@ namespace Microsoft.PowerShell
             if ((token.TokenFlags & TokenFlags.MemberName) != 0)
             {
                 return _options._memberColor;
+            }
+
+            if (token.Kind == TokenKind.Generic &&
+                _options.UnderlineValidPaths &&
+                _commandValidator != null &&
+                _commandValidator.IsExistingPath(token, _engineIntrinsics))
+            {
+                return GetUnderlinedColor(_options._defaultTokenColor);
             }
 
             return _options._defaultTokenColor;

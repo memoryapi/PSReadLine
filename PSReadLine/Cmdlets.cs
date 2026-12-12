@@ -125,6 +125,7 @@ namespace Microsoft.PowerShell
         /// </summary>
         public const bool DefaultHistorySearchCursorMovesToEnd = false;
         public const bool DefaultHistorySearchFuzzy = false;
+        public const bool DefaultUnderlineValidPaths = true;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -208,6 +209,7 @@ namespace Microsoft.PowerShell
             MaximumKillRingCount = DefaultMaximumKillRingCount;
             HistorySearchCursorMovesToEnd = DefaultHistorySearchCursorMovesToEnd;
             HistorySearchFuzzy = DefaultHistorySearchFuzzy;
+            UnderlineValidPaths = DefaultUnderlineValidPaths;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
             DingTone = DefaultDingTone;
@@ -347,6 +349,7 @@ namespace Microsoft.PowerShell
         public int MaximumKillRingCount { get; set; }
         public bool HistorySearchCursorMovesToEnd { get; set; }
         public bool HistorySearchFuzzy { get; set; }
+        public bool UnderlineValidPaths { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -719,6 +722,14 @@ namespace Microsoft.PowerShell
             set => _historySearchFuzzy = value;
         }
         internal SwitchParameter? _historySearchFuzzy;
+
+        [Parameter]
+        public SwitchParameter UnderlineValidPaths
+        {
+            get => _underlineValidPaths.GetValueOrDefault();
+            set => _underlineValidPaths = value;
+        }
+        internal SwitchParameter? _underlineValidPaths;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]

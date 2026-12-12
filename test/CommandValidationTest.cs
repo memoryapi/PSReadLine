@@ -214,5 +214,86 @@ namespace Test
             Assert.True(validator.ProcessPending(engineIntrinsics));
             Assert.True(validator.IsCommandValid(modTokens[0], engineIntrinsics, astMod, null));
         }
+
+        [Fact]
+        public void IsPathCandidateText_FiltersOutUrlsUncWildcardsAndFlags()
+        {
+            Assert.True(CommandValidator.IsPathCandidateText("README.md"));
+            Assert.True(CommandValidator.IsPathCandidateText(".."));
+            Assert.True(CommandValidator.IsPathCandidateText("~"));
+            Assert.True(CommandValidator.IsPathCandidateText("~/Documents"));
+            Assert.True(CommandValidator.IsPathCandidateText(@".\build.ps1"));
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            {
+                Assert.True(CommandValidator.IsPathCandidateText(@"C:\Users"));
+            }
+
+            Assert.False(CommandValidator.IsPathCandidateText(""));
+            Assert.False(CommandValidator.IsPathCandidateText("-Force"));
+            Assert.False(CommandValidator.IsPathCandidateText("--porcelain"));
+            Assert.False(CommandValidator.IsPathCandidateText("*.ps1"));
+            Assert.False(CommandValidator.IsPathCandidateText("file?.txt"));
+            Assert.False(CommandValidator.IsPathCandidateText("https://example.com/path"));
+            Assert.False(CommandValidator.IsPathCandidateText(@"HKLM:\Software"));
+            Assert.False(CommandValidator.IsPathCandidateText(@"\\unreachable-server\share"));
+            Assert.False(CommandValidator.IsPathCandidateText("//unreachable-server/share"));
+        }
+
+        [Fact]
+        public void IsExistingPath_ValidatesFilesDirsQuotedPathsAndClearsOnNewPrompt()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "psrl-existpath-" + Guid.NewGuid().ToString("N"));
+            string subDir = Path.Combine(tempRoot, "my folder");
+            Directory.CreateDirectory(subDir);
+            string filePath = Path.Combine(tempRoot, "notes.txt");
+            File.WriteAllText(filePath, "hello");
+
+            try
+            {
+                using var ps = System.Management.Automation.PowerShell.Create();
+                ps.AddScript($"Set-Location -LiteralPath '{tempRoot.Replace("'", "''")}'").Invoke();
+                ps.Commands.Clear();
+                var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<System.Management.Automation.EngineIntrinsics>()[0];
+
+                var validator = new CommandValidator(signalRender: null);
+
+                // Unquoted existing file, existing dir, quoted dir with spaces, missing arg, dynamic string
+                System.Management.Automation.Language.Parser.ParseInput(
+                    "cat notes.txt 'my folder' \"my folder\" \"$dyn\" nonexistent.txt ..",
+                    out var tokens,
+                    out _);
+
+                Assert.True(validator.IsExistingPath(tokens[1], engineIntrinsics));   // notes.txt
+                Assert.True(validator.IsExistingPath(tokens[2], engineIntrinsics));   // 'my folder'
+                Assert.True(validator.IsExistingPath(tokens[3], engineIntrinsics));   // "my folder"
+                Assert.False(validator.IsExistingPath(tokens[4], engineIntrinsics));  // "$dyn" (nested variable)
+                Assert.False(validator.IsExistingPath(tokens[5], engineIntrinsics));  // nonexistent.txt
+                Assert.True(validator.IsExistingPath(tokens[6], engineIntrinsics));   // ..
+
+                // Create nonexistent.txt, start new prompt -> cache cleared and now detected immediately
+                File.WriteAllText(Path.Combine(tempRoot, "nonexistent.txt"), "now exists");
+                validator.OnNewPrompt();
+                Assert.Equal(0, validator.ExistingPathCacheCount);
+                Assert.True(validator.IsExistingPath(tokens[5], engineIntrinsics));
+
+                // Wildcard-escaped cmdlet paths (`[brackets`] and back``tick.txt) also underline as valid
+                Directory.CreateDirectory(Path.Combine(tempRoot, "[brackets]"));
+                File.WriteAllText(Path.Combine(tempRoot, "back`tick.txt"), "bt");
+                validator.OnNewPrompt();
+                System.Management.Automation.Language.Parser.ParseInput(
+                    "Get-Item '`[brackets`]' 'back``tick.txt'",
+                    out var escapedTokens,
+                    out _);
+                Assert.True(validator.IsExistingPath(escapedTokens[1], engineIntrinsics));
+                Assert.True(validator.IsExistingPath(escapedTokens[2], engineIntrinsics));
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+        }
     }
 }

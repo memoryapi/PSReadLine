@@ -17,10 +17,21 @@ namespace Test
 {
     public class SmallTerminalCompletionTest
     {
+        public SmallTerminalCompletionTest()
+        {
+            if (Runspace.DefaultRunspace == null)
+            {
+                var rs = RunspaceFactory.CreateRunspace();
+                rs.Open();
+                Runspace.DefaultRunspace = rs;
+            }
+        }
         private sealed class VirtualScreenConsole : TestConsole, IConsole
         {
             private readonly Queue<ConsoleKeyInfo> _keys = new Queue<ConsoleKeyInfo>();
             private readonly char[,] _cells;
+            private readonly bool[,] _underlined;
+            private bool _currentUnderline;
             private readonly Action _onKeyDequeued;
 
             public int ScrollCount { get; private set; }
@@ -44,6 +55,7 @@ namespace Test
                 BufferWidth = WindowWidth = width;
                 BufferHeight = WindowHeight = height;
                 _cells = new char[height, width];
+                _underlined = new bool[height, width];
                 _onKeyDequeued = onKeyDequeued;
                 Clear();
             }
@@ -52,11 +64,17 @@ namespace Test
             {
                 for (int r = 0; r < BufferHeight; r++)
                     for (int c = 0; c < BufferWidth; c++)
+                    {
                         _cells[r, c] = ' ';
+                        _underlined[r, c] = false;
+                    }
+                _currentUnderline = false;
                 CursorLeft = 0;
                 CursorTop = 0;
                 ScrollCount = 0;
             }
+
+            public bool IsCellUnderlined(int row, int col) => _underlined[row, col];
 
             public void EnqueueKey(ConsoleKeyInfo key) => _keys.Enqueue(key);
 
@@ -102,8 +120,25 @@ namespace Test
                     char ch = s[i];
                     if (ch == '\x1b' && i + 1 < s.Length && s[i + 1] == '[')
                     {
+                        int seqStart = i + 2;
                         i += 2;
                         while (i < s.Length && !(s[i] >= '@' && s[i] <= '~')) i++;
+                        if (i < s.Length && s[i] == 'm')
+                        {
+                            string sgr = s.Substring(seqStart, i - seqStart);
+                            if (sgr.Length == 0 || sgr == "0")
+                            {
+                                _currentUnderline = false;
+                            }
+                            else
+                            {
+                                foreach (var code in sgr.Split(';'))
+                                {
+                                    if (code == "0" || code == "24") _currentUnderline = false;
+                                    else if (code == "4") _currentUnderline = true;
+                                }
+                            }
+                        }
                         continue;
                     }
                     if (ch == '\r')
@@ -124,6 +159,7 @@ namespace Test
                     }
 
                     _cells[CursorTop, CursorLeft] = ch;
+                    _underlined[CursorTop, CursorLeft] = _currentUnderline;
                     CursorLeft++;
                     if (CursorLeft >= BufferWidth)
                     {
@@ -144,6 +180,7 @@ namespace Test
                 for (int c = CursorLeft; c < BufferWidth; c++)
                 {
                     _cells[CursorTop, c] = ' ';
+                    _underlined[CursorTop, c] = false;
                 }
             }
 
@@ -152,9 +189,15 @@ namespace Test
                 ScrollCount++;
                 for (int r = 1; r < BufferHeight; r++)
                     for (int c = 0; c < BufferWidth; c++)
+                    {
                         _cells[r - 1, c] = _cells[r, c];
+                        _underlined[r - 1, c] = _underlined[r, c];
+                    }
                 for (int c = 0; c < BufferWidth; c++)
+                {
                     _cells[BufferHeight - 1, c] = ' ';
+                    _underlined[BufferHeight - 1, c] = false;
+                }
             }
         }
 
@@ -283,7 +326,7 @@ namespace Test
 
             var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
             var down = new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false);
-            var esc = new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false);
+            var ctrlG = new ConsoleKeyInfo('\x07', ConsoleKey.G, false, false, true);
             var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
 
             // 36x5 triggers description layout (usable width 35 >= 28) with paging across 8 items
@@ -297,7 +340,7 @@ namespace Test
                 new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false),
                 tab,
                 down, down, down, down, down, down, down,
-                esc,
+                ctrlG,
                 enter);
 
             Assert.Equal("g ", result);
@@ -349,6 +392,77 @@ namespace Test
             Assert.Equal("bravo", result1);
             // Only 1 scroll from AcceptLine's final "\n" on a 1-row screen
             Assert.Equal(1, screen1.ScrollCount);
+        }
+
+        [Fact]
+        public void UnderlineValidPaths_DoesNotBleedIntoClearedTrailingSpaces()
+        {
+            string tempRoot = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "psrl-underline-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(System.IO.Path.Combine(tempRoot, "Desktop"));
+
+            try
+            {
+                using var ps = PowerShell.Create();
+                ps.AddScript($"Set-Location -LiteralPath '{tempRoot.Replace("'", "''")}'").Invoke();
+                ps.Commands.Clear();
+                var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<EngineIntrinsics>()[0];
+
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var singleton = singletonField.GetValue(null);
+
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+
+                var screen = new VirtualScreenConsole(50, 5);
+                screen.Write("PS> ");
+
+                // Type "cd Desktop\Example\" (longer), then backspace "Example\" back to "cd Desktop\" (existing dir).
+                // The cleared cells where "Example\" used to be must NOT inherit underline from "Desktop\".
+                foreach (char ch in @"cd Desktop\Example\")
+                {
+                    screen.EnqueueKey(new ConsoleKeyInfo(ch, ConsoleKey.A, false, false, false));
+                }
+                for (int i = 0; i < @"Example\".Length; i++)
+                {
+                    screen.EnqueueKey(new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false));
+                }
+                screen.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+
+                try
+                {
+                    consoleField.SetValue(singleton, screen);
+                    mockField.SetValue(singleton, new FakeCompleter((i, c) => null));
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, UnderlineValidPaths = true });
+
+                    var result = PSConsoleReadLine.ReadLine(runspace: ps.Runspace, engineIntrinsics: engineIntrinsics, lastRunStatus: true);
+                    Assert.Equal(@"cd Desktop\", result);
+
+                    // Row 0 is "PS> cd Desktop\" (cols 0..14).
+                    // Cols 7..14 ("Desktop\") must be underlined; cols 15..25 (cleared "Example\") must NOT be underlined!
+                    for (int c = 7; c < 15; c++)
+                    {
+                        Assert.True(screen.IsCellUnderlined(0, c), $"Expected col {c} ('{screen.GetRow(0)[c]}') to be underlined");
+                    }
+                    for (int c = 15; c < 30; c++)
+                    {
+                        Assert.False(screen.IsCellUnderlined(0, c), $"Underline bled into cleared col {c}!");
+                    }
+                }
+                finally
+                {
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+            finally
+            {
+                if (System.IO.Directory.Exists(tempRoot))
+                {
+                    System.IO.Directory.Delete(tempRoot, recursive: true);
+                }
+            }
         }
 
         [Theory]

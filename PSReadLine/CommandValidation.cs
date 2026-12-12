@@ -17,6 +17,7 @@ namespace Microsoft.PowerShell
     {
         internal const int MaxCommandCacheEntries = 512;
         internal const int MaxPathCacheEntries = 128;
+        internal const int MaxExistingPathCacheEntries = 256;
         internal const int MaxPendingCommands = 32;
         internal const int DefaultDebounceMilliseconds = 40;
         internal static readonly TimeSpan PositiveCacheTtl = TimeSpan.FromSeconds(15);
@@ -37,6 +38,11 @@ namespace Microsoft.PowerShell
 
         private readonly Dictionary<string, CacheEntry> _pathLookupCache =
             new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private readonly Dictionary<string, CacheEntry> _existingPathCache =
+            new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly char[] s_invalidOrWildcardPathChars = { '*', '?', '<', '>', '"', '|', '\0', '\r', '\n' };
 
         private readonly HashSet<string> _pendingCommands =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -71,6 +77,7 @@ namespace Microsoft.PowerShell
 
         internal int CommandCacheCount => _psCommandCache.Count;
         internal int PathCacheCount => _pathLookupCache.Count;
+        internal int ExistingPathCacheCount => _existingPathCache.Count;
         internal int PendingCommandCount => _pendingCommands.Count;
 
         internal void OnNewPrompt()
@@ -89,6 +96,7 @@ namespace Microsoft.PowerShell
             _debounceTimer.Change(Timeout.Infinite, Timeout.Infinite);
             _pendingCommands.Clear();
             _pathLookupCache.Clear();
+            _existingPathCache.Clear();
 
             // Clear negative entries so newly defined functions, aliases, or imported modules
             // are recognized immediately on the next prompt, while keeping hot positive entries
@@ -302,6 +310,182 @@ namespace Microsoft.PowerShell
             }
 
             return false;
+        }
+
+        internal static string GetUnquotedTokenText(Token token)
+        {
+            if (token == null)
+            {
+                return null;
+            }
+
+            if (token is StringToken stringToken)
+            {
+                return stringToken.Value;
+            }
+
+            return token.Extent.Text;
+        }
+
+        internal static bool IsPathCandidateText(string candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || candidate.Length > 1024)
+            {
+                return false;
+            }
+
+            // Skip flags/switches like -la or --flag
+            if (candidate[0] == '-')
+            {
+                return false;
+            }
+
+            // Skip wildcards and characters invalid in filesystem paths
+            if (candidate.IndexOfAny(s_invalidOrWildcardPathChars) >= 0)
+            {
+                return false;
+            }
+
+            // Never probe UNC network paths (\\server\share or //server/share) on the render thread
+            // as unreachable SMB hosts can stall for tens of seconds.
+            if (candidate.Length >= 2 &&
+                ((candidate[0] == '\\' && candidate[1] == '\\') ||
+                 (candidate[0] == '/' && candidate[1] == '/')))
+            {
+                return false;
+            }
+
+            // Reject URLs and non-filesystem PSDrive/colon tokens (only allow Windows drive letter at index 1).
+            int colonIdx = candidate.IndexOf(':');
+            if (colonIdx >= 0)
+            {
+                if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+                    colonIdx != 1 ||
+                    !char.IsLetter(candidate[0]) ||
+                    candidate.IndexOf(':', 2) >= 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal bool IsExistingPath(Token token, EngineIntrinsics engineIntrinsics)
+        {
+            if (engineIntrinsics == null || token == null)
+            {
+                return false;
+            }
+
+            // Static expandable strings only (skip strings containing variables/subexpressions).
+            if (token is StringExpandableToken expandable &&
+                expandable.NestedTokens != null &&
+                expandable.NestedTokens.Count > 0)
+            {
+                return false;
+            }
+
+            string candidate = GetUnquotedTokenText(token);
+            if (!IsPathCandidateText(candidate))
+            {
+                return false;
+            }
+
+            string cwd = TryGetCurrentFileSystemDirectory(engineIntrinsics);
+            return IsExistingPath(candidate, cwd, _clockTicks());
+        }
+
+        internal bool IsExistingPath(string candidate, string currentDirectory, long nowTicks)
+        {
+            if (!IsPathCandidateText(candidate))
+            {
+                return false;
+            }
+
+            string cacheKey = (currentDirectory ?? string.Empty) + "\0" + candidate;
+            if (_existingPathCache.TryGetValue(cacheKey, out var cached) && nowTicks < cached.ExpiresAtTicks)
+            {
+                return cached.IsValid;
+            }
+
+            bool exists = ProbeExistingPath(candidate, currentDirectory);
+            SetBoundedCacheEntry(_existingPathCache, MaxExistingPathCacheEntries, cacheKey, exists, nowTicks, PathCacheTtl);
+            return exists;
+        }
+
+        private static bool ProbeExistingPath(string candidate, string currentDirectory)
+        {
+            try
+            {
+                string expanded = candidate;
+                if (expanded == "~")
+                {
+                    expanded = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (string.IsNullOrEmpty(expanded))
+                    {
+                        return false;
+                    }
+                }
+                else if (expanded.Length >= 2 && expanded[0] == '~' && (expanded[1] == '/' || expanded[1] == '\\'))
+                {
+                    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (!string.IsNullOrEmpty(home))
+                    {
+                        expanded = Path.Combine(home, expanded.Substring(2));
+                    }
+                }
+
+                string fullPath;
+                if (Path.IsPathFullyQualified(expanded))
+                {
+                    fullPath = expanded;
+                }
+                else if (Path.IsPathRooted(expanded))
+                {
+                    // Root-relative path like \Windows on Windows: anchor to current drive root.
+                    if (!string.IsNullOrEmpty(currentDirectory))
+                    {
+                        string root = Path.GetPathRoot(currentDirectory);
+                        fullPath = !string.IsNullOrEmpty(root)
+                            ? Path.Combine(root, expanded.TrimStart('\\', '/'))
+                            : expanded;
+                    }
+                    else
+                    {
+                        fullPath = expanded;
+                    }
+                }
+                else if (!string.IsNullOrEmpty(currentDirectory))
+                {
+                    fullPath = Path.Combine(currentDirectory, expanded);
+                }
+                else
+                {
+                    return false;
+                }
+
+                if (Path.Exists(fullPath))
+                {
+                    return true;
+                }
+
+                // Also recognize PowerShell wildcard-escaped paths such as '`[brackets`]' or 'back``tick.txt'
+                if (candidate.IndexOf('`') >= 0)
+                {
+                    string unescaped = WildcardPattern.Unescape(fullPath);
+                    if (!string.Equals(unescaped, fullPath, StringComparison.Ordinal) && Path.Exists(unescaped))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         internal bool IsCommandValid(
