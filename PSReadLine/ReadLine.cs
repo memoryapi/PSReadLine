@@ -60,7 +60,10 @@ namespace Microsoft.PowerShell
         private AutoResetEvent _readKeyWaitHandle;
         private AutoResetEvent _keyReadWaitHandle;
         internal AutoResetEvent _renderWaitHandle;
+        internal AutoResetEvent _resizeWaitHandle;
         internal CommandValidator _commandValidator;
+        private UnixResizeWatcher _unixResizeWatcher;
+        private volatile bool _allowResizeWakeup;
         private CancellationToken _cancelReadCancellationToken;
         internal ManualResetEvent _closingWaitHandle;
         private WaitHandle[] _threadProcWaitHandles;
@@ -94,7 +97,7 @@ namespace Microsoft.PowerShell
             return runspace?.ConnectionInfo != null;
         }
 
-        private void ReadOneOrMoreKeys()
+        private bool ReadOneOrMoreKeys()
         {
             _readkeyStopwatch.Restart();
             while (_console.KeyAvailable)
@@ -141,6 +144,29 @@ namespace Microsoft.PowerShell
                     }
                     else
                     {
+                        if (_unixResizeWatcher != null &&
+                            _console.GetType() == typeof(VirtualTerminal) &&
+                            !VirtualTerminal.HasReadKeyOverride &&
+                            !_console.KeyAvailable)
+                        {
+                            var waitResult = _unixResizeWatcher.WaitForInputOrResize();
+                            if (waitResult == UnixWaitResult.Shutdown)
+                            {
+                                return false;
+                            }
+                            if (waitResult == UnixWaitResult.Resize)
+                            {
+                                if (_allowResizeWakeup)
+                                {
+                                    // Park the readkey thread without holding Console.ReadKey() so the
+                                    // pipeline thread can safely query cursor position and redraw the prompt.
+                                    _resizeWaitHandle.Set();
+                                    return false;
+                                }
+                                continue;
+                            }
+                        }
+
                         _charMap.ProcessKey(_console.ReadKey());
                     }
                 }
@@ -151,6 +177,8 @@ namespace Microsoft.PowerShell
                     _queuedKeys.Enqueue(key);
                 }
             }
+
+            return true;
         }
 
         private void ReadKeyThreadProc()
@@ -162,10 +190,11 @@ namespace Microsoft.PowerShell
                 if (handleId == 1) // It was the _closingWaitHandle that was signaled.
                     break;
 
-                ReadOneOrMoreKeys();
-
-                // One or more keys were read - let ReadKey know we're done.
-                _keyReadWaitHandle.Set();
+                if (ReadOneOrMoreKeys())
+                {
+                    // One or more keys were read - let ReadKey know we're done.
+                    _keyReadWaitHandle.Set();
+                }
             }
         }
 
@@ -182,6 +211,8 @@ namespace Microsoft.PowerShell
             // By waiting for a key on a different thread, our pipeline execution thread
             // (the thread ReadLine is called from) avoid being blocked in code that can't
             // be unblocked and instead blocks on events we control.
+            _singleton._allowResizeWakeup = allowDeferredRender;
+
             if (_singleton._lineAcceptedExceptionThrown)
             {
                 // If we threw a 'LineAcceptedException', it means that "AcceptLine" was called within an 'OnIdle' handler the last time
@@ -219,8 +250,27 @@ namespace Microsoft.PowerShell
                                 _singleton._commandValidator.ProcessPending(_singleton._engineIntrinsics) &&
                                 _singleton._buffer.Length > 0)
                             {
-                                _singleton.RenderWithPredictionQueryPaused();
+                                // Avoid querying CursorLeft/CursorTop while _readKeyThread is blocked in
+                                // Console.ReadKey() — on Unix that blocks on StdInReader's lock until a key is pressed.
+                                bool prevHandleResizing = _singleton._handlePotentialResizing;
+                                _singleton._handlePotentialResizing = false;
+                                try
+                                {
+                                    _singleton.RenderWithPredictionQueryPaused();
+                                }
+                                finally
+                                {
+                                    _singleton._handlePotentialResizing = prevHandleResizing;
+                                }
                             }
+                            continue;
+                        }
+                        if (allowDeferredRender && waitHandles[handleId] == _singleton._resizeWaitHandle)
+                        {
+                            // _readKeyThread yielded and is parked on _readKeyWaitHandle (not inside Console.ReadKey),
+                            // so it is safe to query cursor position and redraw the prompt live on SIGWINCH.
+                            _singleton.HandleUnixResize();
+                            _singleton._readKeyWaitHandle.Set();
                             continue;
                         }
                         break;
@@ -323,6 +373,7 @@ namespace Microsoft.PowerShell
             }
             finally
             {
+                _singleton._allowResizeWakeup = false;
                 ps?.Dispose();
             }
 
@@ -789,6 +840,7 @@ namespace Microsoft.PowerShell
             }
 
             _commandValidator?.OnNewPrompt();
+            _unixResizeWatcher?.ResetPending();
 
             _buffer.Clear();
             _edits = new List<EditItem>();
@@ -946,9 +998,11 @@ namespace Microsoft.PowerShell
             _keyReadWaitHandle = new AutoResetEvent(false);
             _closingWaitHandle = new ManualResetEvent(false);
             _renderWaitHandle = new AutoResetEvent(false);
+            _resizeWaitHandle = new AutoResetEvent(false);
             _commandValidator = new CommandValidator(() => _renderWaitHandle.Set());
+            _unixResizeWatcher = UnixResizeWatcher.TryCreate();
             _requestKeyWaitHandles = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle};
-            _requestKeyWaitHandlesWithRender = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle, _renderWaitHandle};
+            _requestKeyWaitHandlesWithRender = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle, _renderWaitHandle, _resizeWaitHandle};
             _threadProcWaitHandles = new WaitHandle[] {_readKeyWaitHandle, _closingWaitHandle};
 
             // This is for a "being hosted in an alternate appdomain scenario" (the
@@ -960,6 +1014,7 @@ namespace Microsoft.PowerShell
                 AppDomain.CurrentDomain.DomainUnload += (x, y) =>
                 {
                     _closingWaitHandle.Set();
+                    _unixResizeWatcher?.SignalShutdown();
                     _readKeyThread.Join(); // may need to wait for history to be written
                 };
             }

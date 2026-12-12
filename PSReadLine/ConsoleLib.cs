@@ -16,6 +16,8 @@ namespace Microsoft.PowerShell.Internal
         private static Func<bool, ConsoleKeyInfo> _readKeyOverride;
         #pragma warning restore CS0649
 
+        internal static bool HasReadKeyOverride => _readKeyOverride != null;
+
         private static Lazy<Func<bool, ConsoleKeyInfo>> _readKeyMethod = new Lazy<Func<bool, ConsoleKeyInfo>>(
             () => _readKeyOverride == null ? Console.ReadKey : _readKeyOverride);
 

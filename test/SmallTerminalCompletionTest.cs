@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Management.Automation.Runspaces;
@@ -29,8 +30,8 @@ namespace Test
         private sealed class VirtualScreenConsole : TestConsole, IConsole
         {
             private readonly Queue<ConsoleKeyInfo> _keys = new Queue<ConsoleKeyInfo>();
-            private readonly char[,] _cells;
-            private readonly bool[,] _underlined;
+            private char[,] _cells;
+            private bool[,] _underlined;
             private bool _currentUnderline;
             private readonly Action _onKeyDequeued;
 
@@ -77,6 +78,17 @@ namespace Test
             public bool IsCellUnderlined(int row, int col) => _underlined[row, col];
 
             public void EnqueueKey(ConsoleKeyInfo key) => _keys.Enqueue(key);
+
+            public void ResizeTo(int newWidth, int newHeight, int cursorLeft, int cursorTop)
+            {
+                BufferWidth = WindowWidth = newWidth;
+                BufferHeight = WindowHeight = newHeight;
+                _cells = new char[newHeight, newWidth];
+                _underlined = new bool[newHeight, newWidth];
+                Clear();
+                CursorLeft = cursorLeft;
+                CursorTop = cursorTop;
+            }
 
             public new ConsoleKeyInfo ReadKey()
             {
@@ -137,6 +149,30 @@ namespace Test
                                     if (code == "0" || code == "24") _currentUnderline = false;
                                     else if (code == "4") _currentUnderline = true;
                                 }
+                            }
+                        }
+                        else if (i < s.Length && s[i] == 'J')
+                        {
+                            string mode = s.Substring(seqStart, i - seqStart);
+                            if (mode.Length == 0 || mode == "0")
+                            {
+                                for (int c = CursorLeft; c < BufferWidth; c++)
+                                {
+                                    _cells[CursorTop, c] = ' ';
+                                    _underlined[CursorTop, c] = false;
+                                }
+                                for (int r = CursorTop + 1; r < BufferHeight; r++)
+                                {
+                                    for (int c = 0; c < BufferWidth; c++)
+                                    {
+                                        _cells[r, c] = ' ';
+                                        _underlined[r, c] = false;
+                                    }
+                                }
+                            }
+                            else if (mode == "2")
+                            {
+                                Clear();
                             }
                         }
                         continue;
@@ -462,6 +498,118 @@ namespace Test
                 {
                     System.IO.Directory.Delete(tempRoot, recursive: true);
                 }
+            }
+        }
+
+        [Fact]
+        public void UnixResize_RedrawsPromptWhenTerminalReflowsCursorToBlankBottomRow()
+        {
+            using var ps = PowerShell.Create();
+            ps.AddScript("function global:prompt { 'PS> ' }").Invoke();
+            ps.Commands.Clear();
+            var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<EngineIntrinsics>()[0];
+
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var redrawField = typeof(PSConsoleReadLine).GetField("_redrawPromptOnResize", BindingFlags.Instance | BindingFlags.NonPublic);
+            var singleton = singletonField.GetValue(null);
+
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+            var origRedraw = (bool)redrawField.GetValue(singleton);
+
+            bool resized = false;
+            VirtualScreenConsole screen = null;
+            screen = new VirtualScreenConsole(80, 10, onKeyDequeued: () =>
+            {
+                if (!resized)
+                {
+                    resized = true;
+                    // Simulate footclient font-zoom/reflow after Ctrl+L: grid shrinks to 40x6,
+                    // row-0 prompt is pushed off-screen, and cursor lands at col 15 on blank bottom row 5.
+                    screen.ResizeTo(newWidth: 40, newHeight: 6, cursorLeft: 15, cursorTop: 5);
+                }
+            });
+            // Initial prompt at row 0 (15 chars wide, e.g. "admin@host ~> ")
+            screen.Write("admin@host ~>  ");
+
+            screen.EnqueueKey(new ConsoleKeyInfo('h', ConsoleKey.H, false, false, false));
+            screen.EnqueueKey(new ConsoleKeyInfo('i', ConsoleKey.I, false, false, false));
+            screen.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+
+            try
+            {
+                consoleField.SetValue(singleton, screen);
+                mockField.SetValue(singleton, new FakeCompleter((i, c) => null));
+                redrawField.SetValue(singleton, true);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs });
+
+                var result = PSConsoleReadLine.ReadLine(runspace: ps.Runspace, engineIntrinsics: engineIntrinsics, lastRunStatus: true);
+                Assert.Equal("hi", result);
+
+                // After AcceptLine's final '\n' from row 5 (bottom row), the redrawn prompt + "hi" scrolled up by 1.
+                // Verify the prompt was redrawn cleanly (starting with "PS ") and "hi" appears immediately after "> "
+                // (not orphaned on a blank line with an invisible prompt gap).
+                var fullScreen = string.Concat(Enumerable.Range(0, 6).Select(r => screen.GetRow(r).TrimEnd()));
+                Assert.Contains("PS ", fullScreen);
+                Assert.EndsWith("> hi", screen.GetRow(4).TrimEnd());
+            }
+            finally
+            {
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
+                redrawField.SetValue(singleton, origRedraw);
+            }
+        }
+
+        [Fact]
+        public void UnixResize_HandleUnixResize_RedrawsPromptImmediatelyOnEmptyBufferWithoutKeypress()
+        {
+            using var ps = PowerShell.Create();
+            var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<EngineIntrinsics>()[0];
+
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var redrawField = typeof(PSConsoleReadLine).GetField("_redrawPromptOnResize", BindingFlags.Instance | BindingFlags.NonPublic);
+            var initMethod = typeof(PSConsoleReadLine).GetMethod("Initialize", BindingFlags.Instance | BindingFlags.NonPublic);
+            var singleton = (PSConsoleReadLine)singletonField.GetValue(null);
+
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+            var origRedraw = (bool)redrawField.GetValue(singleton);
+
+            var screen = new VirtualScreenConsole(80, 10);
+            screen.Write("admin@host ~> ");
+
+            try
+            {
+                consoleField.SetValue(singleton, screen);
+                mockField.SetValue(singleton, new FakeCompleter((i, c) => null));
+                redrawField.SetValue(singleton, true);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs });
+
+                initMethod.Invoke(singleton, new object[] { ps.Runspace, engineIntrinsics });
+
+                // Simulate footclient font-zoom: shrinks to 50x6, clears/pushes row-0 prompt off-screen,
+                // and drops cursor on blank bottom row 5 — WITHOUT any keypress!
+                screen.ResizeTo(newWidth: 50, newHeight: 6, cursorLeft: 0, cursorTop: 5);
+
+                // Invoke the live SIGWINCH handler directly on the pipeline thread.
+                singleton.HandleUnixResize();
+
+                // Prompt must now be visibly redrawn right above/at the cursor (no keypress required).
+                var fullScreen = string.Concat(Enumerable.Range(0, 6).Select(r => screen.GetRow(r).TrimEnd()));
+                Assert.Contains("PS ", fullScreen);
+                Assert.EndsWith(">", screen.GetRow(5).TrimEnd());
+                Assert.True(screen.CursorLeft > 0, "Cursor should sit immediately after the redrawn prompt");
+            }
+            finally
+            {
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
+                redrawField.SetValue(singleton, origRedraw);
             }
         }
 

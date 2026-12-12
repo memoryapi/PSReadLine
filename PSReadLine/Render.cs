@@ -168,6 +168,8 @@ namespace Microsoft.PowerShell
         private int _initialY;
         private bool _waitingToRender;
         private bool _handlePotentialResizing;
+        private bool _forceResizePromptRedraw;
+        internal bool _redrawPromptOnResize = !RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
 
         private ConsoleColor _initialForeground;
         private ConsoleColor _initialBackground;
@@ -244,7 +246,10 @@ namespace Microsoft.PowerShell
                 // See the following 2 GitHub issues for more context:
                 //  - https://github.com/PowerShell/PSReadLine/issues/3879#issuecomment-2573996070
                 //  - https://github.com/PowerShell/PowerShell/issues/24696
-                if (elapsedMs < 50)
+                if (elapsedMs < 50 &&
+                    !_forceResizePromptRedraw &&
+                    _previousRender.bufferWidth == _console.BufferWidth &&
+                    _previousRender.bufferHeight == _console.BufferHeight)
                 {
                     _handlePotentialResizing = false;
                 }
@@ -1232,6 +1237,26 @@ namespace Microsoft.PowerShell
             }
         }
 
+        internal void HandleUnixResize()
+        {
+            if (_previousRender.bufferWidth != _console.BufferWidth ||
+                _previousRender.bufferHeight != _console.BufferHeight ||
+                _previousRender.cursorTop != _console.CursorTop)
+            {
+                _handlePotentialResizing = true;
+                _forceResizePromptRedraw = true;
+                try
+                {
+                    RenderWithPredictionQueryPaused();
+                }
+                finally
+                {
+                    _forceResizePromptRedraw = false;
+                    _handlePotentialResizing = true;
+                }
+            }
+        }
+
         private void RecomputeInitialCoords(bool isTextBufferUnchanged)
         {
             if (!_handlePotentialResizing)
@@ -1258,7 +1283,8 @@ namespace Microsoft.PowerShell
                 _previousRender.initialY = _initialY;
             }
 
-            if (_previousRender.bufferWidth == _console.BufferWidth &&
+            if (!_forceResizePromptRedraw &&
+                _previousRender.bufferWidth == _console.BufferWidth &&
                 _previousRender.bufferHeight == _console.BufferHeight)
             {
                 int left = _console.CursorLeft;
@@ -1354,6 +1380,31 @@ namespace Microsoft.PowerShell
                 //    https://github.com/microsoft/terminal/issues/10848, and
                 //    https://github.com/microsoft/terminal/issues/10868
                 _initialY = _console.CursorTop - pt.Y;
+
+                // On Unix terminals (e.g. foot), reflow during window resize or font zoom can push a
+                // cleared prompt off-screen (leaving the cursor on a blank row) or wrap/unwrap the
+                // prompt text so _initialX %= BufferWidth is stale. Redraw the prompt cleanly on the
+                // re-anchored row and clear below so the full buffer renders cleanly right after it.
+                if (_redrawPromptOnResize &&
+                    !Options.ScreenReaderModeEnabled &&
+                    _options.ExtraPromptLineCount == 0 &&
+                    _initialY >= 0 &&
+                    _initialY < _console.BufferHeight)
+                {
+                    _console.CursorVisible = false;
+                    _console.SetCursorPosition(0, _initialY);
+                    _console.Write("\x1b[0J");
+
+                    string newPrompt = GetPrompt();
+                    if (!string.IsNullOrEmpty(newPrompt))
+                    {
+                        _console.Write(newPrompt);
+                    }
+
+                    _initialX = _console.CursorLeft;
+                    _initialY = _console.CursorTop;
+                    _previousRender = _initialPrevRender;
+                }
             }
         }
 
