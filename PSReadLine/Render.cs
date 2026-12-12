@@ -1119,45 +1119,11 @@ namespace Microsoft.PowerShell
             _waitingToRender = false;
         }
 
-        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> s_validCommandCache = new System.Collections.Concurrent.ConcurrentDictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-
-        private bool IsValidCommand(string commandName)
-        {
-            if (s_validCommandCache.TryGetValue(commandName, out bool isValid))
-            {
-                return isValid;
-            }
-
-            s_validCommandCache[commandName] = false;
-
-            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    if (_engineIntrinsics != null)
-                    {
-                        var commandInfo = _engineIntrinsics.InvokeCommand.GetCommands(commandName, System.Management.Automation.CommandTypes.All, nameIsPattern: false).FirstOrDefault();
-                        bool valid = commandInfo != null || UnresolvedCommandCouldSucceed(commandName, _ast);
-                        if (valid)
-                        {
-                            s_validCommandCache[commandName] = true;
-                            _renderWaitHandle.Set();
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            });
-
-            return false;
-        }
-
         private string GetTokenColor(Token token)
         {
             if ((token.TokenFlags & TokenFlags.CommandName) != 0)
             {
-                if (IsValidCommand(token.Extent.Text))
+                if (_commandValidator == null || _commandValidator.IsCommandValid(token, _engineIntrinsics, _ast, UnresolvedCommandCouldSucceed))
                 {
                     return _options._commandColor;
                 }

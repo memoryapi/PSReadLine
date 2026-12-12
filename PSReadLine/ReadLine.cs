@@ -60,10 +60,12 @@ namespace Microsoft.PowerShell
         private AutoResetEvent _readKeyWaitHandle;
         private AutoResetEvent _keyReadWaitHandle;
         internal AutoResetEvent _renderWaitHandle;
+        internal CommandValidator _commandValidator;
         private CancellationToken _cancelReadCancellationToken;
         internal ManualResetEvent _closingWaitHandle;
         private WaitHandle[] _threadProcWaitHandles;
         private WaitHandle[] _requestKeyWaitHandles;
+        private WaitHandle[] _requestKeyWaitHandlesWithRender;
 
         private readonly StringBuilder _buffer;
         private readonly StringBuilder _statusBuffer;
@@ -167,7 +169,7 @@ namespace Microsoft.PowerShell
             }
         }
 
-        internal static PSKeyInfo ReadKey()
+        internal static PSKeyInfo ReadKey(bool allowDeferredRender = false)
         {
             // Reading a key is handled on a different thread.  During process shutdown,
             // PowerShell will wait in it's ConsoleCtrlHandler until the pipeline has completed.
@@ -203,13 +205,22 @@ namespace Microsoft.PowerShell
                     // Next, wait for one of three things:
                     //   - a key is pressed
                     //   - the console is exiting
+                    //   - deferred command validation / PATH index completion (only in the main input loop)
                     //   - 300ms timeout - to process events if we're idle
-                    handleId = WaitHandle.WaitAny(_singleton._requestKeyWaitHandles, 300);
+                    var waitHandles = allowDeferredRender
+                        ? _singleton._requestKeyWaitHandlesWithRender
+                        : _singleton._requestKeyWaitHandles;
+                    handleId = WaitHandle.WaitAny(waitHandles, 300);
                     if (handleId != WaitHandle.WaitTimeout)
                     {
-                        if (_singleton._requestKeyWaitHandles[handleId] == _singleton._renderWaitHandle)
+                        if (allowDeferredRender && waitHandles[handleId] == _singleton._renderWaitHandle)
                         {
-                            _singleton.RenderWithPredictionQueryPaused();
+                            if (_singleton._commandValidator != null &&
+                                _singleton._commandValidator.ProcessPending(_singleton._engineIntrinsics) &&
+                                _singleton._buffer.Length > 0)
+                            {
+                                _singleton.RenderWithPredictionQueryPaused();
+                            }
                             continue;
                         }
                         break;
@@ -562,7 +573,7 @@ namespace Microsoft.PowerShell
 
                 try
                 {
-                    var key = ReadKey();
+                    var key = ReadKey(allowDeferredRender: true);
                     ProcessOneKey(key, _dispatchTable, ignoreIfNoAction: false, arg: null);
                 }
                 catch (LineAcceptedException)
@@ -777,6 +788,8 @@ namespace Microsoft.PowerShell
                 _delayedOneTimeInitCompleted = true;
             }
 
+            _commandValidator?.OnNewPrompt();
+
             _buffer.Clear();
             _edits = new List<EditItem>();
             _undoEditIndex = 0;
@@ -933,7 +946,9 @@ namespace Microsoft.PowerShell
             _keyReadWaitHandle = new AutoResetEvent(false);
             _closingWaitHandle = new ManualResetEvent(false);
             _renderWaitHandle = new AutoResetEvent(false);
-            _requestKeyWaitHandles = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle, _renderWaitHandle};
+            _commandValidator = new CommandValidator(() => _renderWaitHandle.Set());
+            _requestKeyWaitHandles = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle};
+            _requestKeyWaitHandlesWithRender = new WaitHandle[] {_keyReadWaitHandle, _closingWaitHandle, _renderWaitHandle};
             _threadProcWaitHandles = new WaitHandle[] {_readKeyWaitHandle, _closingWaitHandle};
 
             // This is for a "being hosted in an alternate appdomain scenario" (the
