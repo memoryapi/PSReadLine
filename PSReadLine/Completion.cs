@@ -436,34 +436,241 @@ namespace Microsoft.PowerShell
             return s;
         }
 
+        /// <summary>
+        /// Clears up to <paramref name="lineCount"/> lines starting at <paramref name="startRow"/>
+        /// without ever writing newlines or scrolling the console buffer.
+        /// </summary>
+        private void ClearScreenLines(int startRow, int lineCount)
+        {
+            if (lineCount <= 0)
+            {
+                return;
+            }
+
+            int bufferHeight = _console.BufferHeight;
+            int bufferWidth = _console.BufferWidth;
+            if (bufferHeight <= 0 || bufferWidth <= 0)
+            {
+                return;
+            }
+
+            if (startRow < 0)
+            {
+                lineCount += startRow;
+                startRow = 0;
+            }
+
+            if (lineCount <= 0 || startRow >= bufferHeight)
+            {
+                return;
+            }
+
+            int clampedCount = Math.Min(lineCount, bufferHeight - startRow);
+            int savedLeft = Math.Max(0, Math.Min(_console.CursorLeft, bufferWidth - 1));
+            int savedTop = Math.Max(0, Math.Min(_console.CursorTop, bufferHeight - 1));
+
+            for (int i = 0; i < clampedCount; i++)
+            {
+                _console.SetCursorPosition(0, startRow + i);
+                _console.BlankRestOfLine();
+            }
+
+            _console.SetCursorPosition(savedLeft, savedTop);
+        }
+
+        internal static int GetUsableMenuRowWidth(int bufferWidth)
+        {
+            // Keep at least 1 cell margin before the right edge so writing a menu row
+            // never triggers terminal auto-wrap before the explicit newline.
+            return Math.Max(1, bufferWidth - 1);
+        }
+
+        internal static void ComputeMenuPaging(int totalRows, int availableHeight, out int visibleRows, out bool allowMoreIndicator)
+        {
+            if (totalRows <= 0 || availableHeight <= 0)
+            {
+                visibleRows = 0;
+                allowMoreIndicator = false;
+                return;
+            }
+
+            if (totalRows <= availableHeight)
+            {
+                visibleRows = totalRows;
+                allowMoreIndicator = false;
+                return;
+            }
+
+            // Paging needed: reserve 1 line for the "…and N more rows" indicator only when
+            // at least 2 lines are available; on a 1-line budget show 1 item with no footer.
+            if (availableHeight >= 2)
+            {
+                visibleRows = availableHeight - 1;
+                allowMoreIndicator = true;
+            }
+            else
+            {
+                visibleRows = 1;
+                allowMoreIndicator = false;
+            }
+        }
+
         private class Menu : DisplayBlockBase
         {
-            internal int PreviousTop;
             internal int ColumnWidth;
             internal int BufferLines;
             internal int Rows;
             internal int Columns;
             internal int ToolTipLines;
 
-            // Fish-style paging fields
-            internal int VisibleRows;          // max rows that fit on screen
-            internal int ScrollTop;            // first visible logical row
+            // Fish-style paging & layout fields
+            internal int VisibleRows;           // max rows that fit on screen (0 = no space to draw menu)
+            internal bool AllowMoreIndicator;   // true if 1 extra line is reserved for the "…and N more rows" footer
+            internal int ScrollTop;             // first visible logical row
             internal bool UseDescriptionLayout; // single-column with inline descriptions
             internal int ItemColumnWidth;       // width of the item portion in description mode
             internal int DescColumnWidth;       // width of the description portion
+            internal int LayoutBufferWidth;     // BufferWidth used for current column/row calculations
+            internal int MaxItemWidth;          // cached max ListItemText cell width
+            internal bool CanUseDescriptions;   // true if tooltips are meaningful and items are not all paths
+
+            // Exact tracking of the last rendered rectangle for safe non-scrolling cleanup
+            internal int LastRenderedTop = -1;
+            internal int LastRenderedLines;
+            private int _scrollDeltaDuringDraw;
 
             internal Collection<CompletionResult> MenuItems;
             internal CompletionResult CurrentMenuItem => MenuItems[CurrentSelection];
             internal int CurrentSelection;
 
-            /// <summary>
-            /// Returns how many screen lines this menu actually rendered (for clearing).
-            /// </summary>
-            private int RenderedLineCount()
+            protected override void OnScrolled(int scrollCnt)
             {
-                bool paging = VisibleRows > 0 && VisibleRows < Rows;
-                int drawnRows = paging ? VisibleRows : Rows;
-                bool hasMoreIndicator = paging && (ScrollTop + VisibleRows < Rows);
+                _scrollDeltaDuringDraw += scrollCnt;
+                if (LastRenderedLines > 0)
+                {
+                    LastRenderedTop -= scrollCnt;
+                }
+            }
+
+            internal void NotifyExternalScroll(int scrollCnt)
+            {
+                if (scrollCnt > 0)
+                {
+                    Top -= scrollCnt;
+                    if (LastRenderedLines > 0)
+                    {
+                        LastRenderedTop -= scrollCnt;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Recomputes column/row layout and paging bounds for the current console dimensions.
+            /// Returns true if layout or scroll position changed and requires a full redraw.
+            /// </summary>
+            internal bool UpdateLayout(int bufferWidth, int windowHeight, int bufferHeight, int bufferLines, bool menuSelect)
+            {
+                bool changed = false;
+                BufferLines = bufferLines;
+
+                if (LayoutBufferWidth != bufferWidth)
+                {
+                    LayoutBufferWidth = bufferWidth;
+                    int maxRowWidth = GetUsableMenuRowWidth(bufferWidth);
+
+                    bool useDesc = false;
+                    int itemColWidth = 0;
+                    int descColWidth = 0;
+
+                    if (CanUseDescriptions && maxRowWidth >= 28)
+                    {
+                        itemColWidth = Math.Max(1, Math.Min(MaxItemWidth + 2, maxRowWidth / 2));
+                        int remaining = maxRowWidth - itemColWidth;
+                        if (remaining >= 20)
+                        {
+                            descColWidth = remaining;
+                            useDesc = true;
+                        }
+                    }
+
+                    int newColWidth;
+                    int newColumns;
+                    int newRows;
+
+                    if (useDesc)
+                    {
+                        newColWidth = maxRowWidth;
+                        newColumns = 1;
+                        newRows = MenuItems.Count;
+                    }
+                    else
+                    {
+                        newColWidth = Math.Max(1, Math.Min(MaxItemWidth + 2, maxRowWidth));
+                        newColumns = Math.Max(1, maxRowWidth / newColWidth);
+                        newRows = (MenuItems.Count + newColumns - 1) / newColumns;
+                    }
+
+                    if (UseDescriptionLayout != useDesc ||
+                        ItemColumnWidth != itemColWidth ||
+                        DescColumnWidth != descColWidth ||
+                        ColumnWidth != newColWidth ||
+                        Columns != newColumns ||
+                        Rows != newRows)
+                    {
+                        UseDescriptionLayout = useDesc;
+                        ItemColumnWidth = itemColWidth;
+                        DescColumnWidth = descColWidth;
+                        ColumnWidth = newColWidth;
+                        Columns = newColumns;
+                        Rows = newRows;
+                        changed = true;
+                    }
+                }
+
+                if (menuSelect)
+                {
+                    int effectiveHeight = Math.Min(windowHeight, bufferHeight);
+                    int availableHeight = effectiveHeight - bufferLines;
+                    ComputeMenuPaging(Rows, availableHeight, out int newVisibleRows, out bool newAllowMore);
+
+                    if (VisibleRows != newVisibleRows || AllowMoreIndicator != newAllowMore)
+                    {
+                        VisibleRows = newVisibleRows;
+                        AllowMoreIndicator = newAllowMore;
+                        changed = true;
+                    }
+
+                    int maxScrollTop = VisibleRows > 0 ? Math.Max(0, Rows - VisibleRows) : 0;
+                    if (ScrollTop > maxScrollTop)
+                    {
+                        ScrollTop = maxScrollTop;
+                        changed = true;
+                    }
+
+                    if (EnsureSelectionVisible())
+                    {
+                        changed = true;
+                    }
+                }
+
+                return changed;
+            }
+
+            /// <summary>
+            /// Returns how many screen lines this menu currently occupies when rendered.
+            /// </summary>
+            internal int RenderedLineCount()
+            {
+                if (VisibleRows <= 0)
+                {
+                    return 0;
+                }
+
+                bool paging = VisibleRows < Rows;
+                int startRow = paging ? ScrollTop : 0;
+                int endRow = paging ? Math.Min(ScrollTop + VisibleRows, Rows) : Rows;
+                int drawnRows = Math.Max(0, endRow - startRow);
+                bool hasMoreIndicator = paging && AllowMoreIndicator && (endRow < Rows);
                 return drawnRows + (hasMoreIndicator ? 1 : 0);
             }
 
@@ -477,20 +684,51 @@ namespace Microsoft.PowerShell
                     SaveCursor();
                 }
 
-                PreviousTop = Top;
+                // Capture previous rendered extent before drawing/scrolling so leftover lines
+                // (e.g. disappearing "…and N more rows" footer or shrunk menu) are erased cleanly.
+                int oldStartRow = -1;
+                int oldEndRow = -1;
+                if (previousMenu != null && (previousMenu.LastRenderedLines > 0 || previousMenu.ToolTipLines > 0))
+                {
+                    oldStartRow = previousMenu.LastRenderedTop;
+                    oldEndRow = previousMenu.LastRenderedTop + previousMenu.LastRenderedLines + previousMenu.ToolTipLines;
+                }
+                else if (LastRenderedLines > 0 || ToolTipLines > 0)
+                {
+                    oldStartRow = LastRenderedTop;
+                    oldEndRow = LastRenderedTop + LastRenderedLines + ToolTipLines;
+                }
+
+                if (menuSelect && VisibleRows <= 0)
+                {
+                    // Not enough vertical space to render any menu rows without pushing the prompt off-screen.
+                    if (oldEndRow > oldStartRow)
+                    {
+                        Singleton.ClearScreenLines(oldStartRow, oldEndRow - oldStartRow);
+                    }
+                    LastRenderedTop = -1;
+                    LastRenderedLines = 0;
+                    ToolTipLines = 0;
+                    RestoreCursor();
+                    console.CursorVisible = true;
+                    return;
+                }
+
+                _scrollDeltaDuringDraw = 0;
                 MoveCursorToStartDrawingPosition(console);
 
                 var bufferWidth = console.BufferWidth;
+                var maxRowWidth = GetUsableMenuRowWidth(bufferWidth);
                 var items = this.MenuItems;
 
-                bool paging = VisibleRows > 0 && VisibleRows < Rows;
+                bool paging = menuSelect && VisibleRows > 0 && VisibleRows < Rows;
                 int startRow = paging ? ScrollTop : 0;
                 int endRow = paging ? Math.Min(ScrollTop + VisibleRows, Rows) : Rows;
-                int drawnRows = endRow - startRow;
+                int drawnRows = Math.Max(0, endRow - startRow);
 
                 // How many rows remain hidden below?
                 int hiddenBelow = Rows - endRow;
-                bool hasMoreIndicator = paging && hiddenBelow > 0;
+                bool hasMoreIndicator = paging && AllowMoreIndicator && hiddenBelow > 0;
 
                 for (var visIdx = 0; visIdx < drawnRows; visIdx++)
                 {
@@ -531,7 +769,7 @@ namespace Microsoft.PowerShell
                         }
                     }
 
-                    // Erase the rest of the line
+                    // Erase the rest of the line (safe because cells <= maxRowWidth < bufferWidth)
                     if (cells < bufferWidth)
                     {
                         console.BlankRestOfLine();
@@ -546,21 +784,23 @@ namespace Microsoft.PowerShell
                     }
                 }
 
-                // Draw the "…and N more rows" indicator
+                // Draw the "…and N more rows" indicator (truncated to maxRowWidth so it never wraps)
                 if (hasMoreIndicator)
                 {
                     string moreText = $"\u2026and {hiddenBelow} more rows";
-                    // Dim color (dark gray)
+                    if (LengthInBufferCells(moreText) > maxRowWidth)
+                    {
+                        moreText = maxRowWidth <= 1
+                            ? "\u2026"
+                            : SubstringByCells(moreText, maxRowWidth);
+                    }
+
                     console.Write("\x1b[90m");
                     console.Write(moreText);
                     console.Write(VTColorUtils.AnsiReset);
                     console.BlankRestOfLine();
 
-                    if (menuSelect)
-                    {
-                        // Don't add newline after the last line
-                    }
-                    else
+                    if (!menuSelect)
                     {
                         AdjustForPossibleScroll(1);
                         MoveCursorDown(1);
@@ -569,34 +809,24 @@ namespace Microsoft.PowerShell
 
                 int totalRenderedNow = drawnRows + (hasMoreIndicator ? 1 : 0);
 
-                // Clear leftover lines from previous menu
-                int previousRendered = 0;
-                if (previousMenu != null)
+                // Adjust previous bottom boundary for any scrolling that occurred during this draw,
+                // then clear leftover lines below the new menu WITHOUT scrolling.
+                if (oldEndRow >= 0)
                 {
-                    previousRendered = previousMenu.RenderedLineCount() + previousMenu.ToolTipLines;
+                    oldEndRow -= _scrollDeltaDuringDraw;
+                    int newEndRow = Top + totalRenderedNow;
+                    if (oldEndRow > newEndRow)
+                    {
+                        Singleton.ClearScreenLines(newEndRow, oldEndRow - newEndRow);
+                    }
                 }
 
-                if (previousRendered > totalRenderedNow)
-                {
-                    if (console.CursorLeft != 0)
-                    {
-                        MoveCursorDown(1);
-                    }
-                    Singleton.WriteBlankLines(previousRendered - totalRenderedNow);
-                }
+                LastRenderedTop = Top;
+                LastRenderedLines = totalRenderedNow;
+                ToolTipLines = 0;
 
                 if (menuSelect)
                 {
-                    // if the menu has moved, we need to clear the lines under it
-                    if (Top < PreviousTop)
-                    {
-                        if (console.CursorLeft != 0)
-                        {
-                            MoveCursorDown(1);
-                        }
-                        Singleton.WriteBlankLines(PreviousTop - Top);
-                    }
-
                     RestoreCursor();
                     console.CursorVisible = true;
                 }
@@ -604,20 +834,41 @@ namespace Microsoft.PowerShell
 
             public void Clear()
             {
-                int linesToClear = RenderedLineCount() + ToolTipLines;
-                var console = Singleton._console;
-                int clampedTop = Math.Max(0, Math.Min(Top, console.BufferHeight - 1));
-                if (linesToClear > 0 && clampedTop < console.BufferHeight)
+                int linesToClear = LastRenderedLines + ToolTipLines;
+                if (linesToClear > 0 && LastRenderedTop >= 0)
                 {
-                    Singleton.WriteBlankLines(clampedTop, linesToClear);
+                    Singleton.ClearScreenLines(LastRenderedTop, linesToClear);
                 }
+                LastRenderedLines = 0;
+                LastRenderedTop = -1;
+                ToolTipLines = 0;
             }
 
             public void UpdateMenuSelection(int selectedItem, bool select, bool showTooltips, string toolTipColor)
             {
+                if (VisibleRows <= 0 || selectedItem < 0 || selectedItem >= MenuItems.Count)
+                {
+                    return;
+                }
+
                 var console = Singleton._console;
                 var menuItem = MenuItems[selectedItem];
                 var listItem = menuItem.ListItemText;
+
+                int logicalRow = UseDescriptionLayout ? selectedItem : (selectedItem % Rows);
+                int visRow = logicalRow - ScrollTop;
+                if (visRow < 0 || visRow >= VisibleRows)
+                {
+                    // Selection is outside the currently rendered viewport; never write onto prompt lines.
+                    return;
+                }
+
+                int screenRow = Top + visRow;
+                int screenCol = UseDescriptionLayout ? 0 : (ColumnWidth * (selectedItem / Rows));
+                if (screenRow < 0 || screenRow >= console.BufferHeight || screenCol < 0 || screenCol >= console.BufferWidth)
+                {
+                    return;
+                }
 
                 // In description mode, the descriptions are already inline - no separate tooltip
                 if (UseDescriptionLayout)
@@ -642,13 +893,12 @@ namespace Microsoft.PowerShell
                 if (showTooltips)
                 {
                     // Determine if showing the tooltip would scroll the top of our buffer off the screen.
-
                     int lineLength = 0;
                     bool fullLine = false;
                     for (var i = 0; i < toolTip.Length; i++)
                     {
                         char c = toolTip[i];
-                        if (c == '\r' && i < toolTip.Length && toolTip[i+1] == '\n')
+                        if (c == '\r' && i + 1 < toolTip.Length && toolTip[i + 1] == '\n')
                         {
                             // Skip the newline, but handle LF, CRLF, and CR.
                             i += 1;
@@ -682,8 +932,9 @@ namespace Microsoft.PowerShell
                     }
 
                     int renderedRows = RenderedLineCount();
-                    // The +1 is for the blank line between the menu and tooltips.
-                    if (BufferLines + renderedRows + toolTipLines + 1 > console.WindowHeight)
+                    int effectiveHeight = Math.Min(console.WindowHeight, console.BufferHeight);
+                    // Only show tooltip if it fits cleanly without pushing the prompt off screen.
+                    if (BufferLines + renderedRows + toolTipLines > effectiveHeight)
                     {
                         showTooltips = false;
                     }
@@ -691,40 +942,22 @@ namespace Microsoft.PowerShell
 
                 SaveCursor();
 
-                int screenRow;
-                int screenCol;
-
-                if (UseDescriptionLayout)
-                {
-                    // Description mode: 1 item per row, adjusted for scroll
-                    screenRow = Top + (selectedItem - ScrollTop);
-                    screenCol = 0;
-                }
-                else
-                {
-                    // Grid mode: column-major, adjusted for scroll
-                    int logicalRow = selectedItem % Rows;
-                    screenRow = Top + (logicalRow - ScrollTop);
-                    screenCol = ColumnWidth * (selectedItem / Rows);
-                }
-
-                // Clamp to valid buffer bounds (terminal may have been resized)
-                screenRow = Math.Max(0, Math.Min(screenRow, console.BufferHeight - 1));
-                screenCol = Math.Max(0, Math.Min(screenCol, console.BufferWidth - 1));
-
                 console.SetCursorPosition(screenCol, screenRow);
 
+                int maxWriteWidth = Math.Max(1, console.BufferWidth - 1 - screenCol);
                 if (UseDescriptionLayout)
                 {
                     // Highlight just the item column portion
+                    int width = Math.Min(ItemColumnWidth, maxWriteWidth);
                     if (select) console.Write(Singleton.Options._selectionColor);
-                    console.Write(GetMenuItem(listItem, ItemColumnWidth));
+                    console.Write(GetMenuItem(listItem, width));
                     if (select) console.Write(VTColorUtils.AnsiReset);
                 }
                 else
                 {
+                    int width = Math.Min(ColumnWidth, maxWriteWidth);
                     if (select) console.Write(Singleton.Options._selectionColor);
-                    console.Write(GetMenuItem(listItem, ColumnWidth));
+                    console.Write(GetMenuItem(listItem, width));
                     if (select) console.Write(VTColorUtils.AnsiReset);
                 }
 
@@ -733,16 +966,19 @@ namespace Microsoft.PowerShell
                 {
                     Debug.Assert(select, "On unselect, caller must clear the tooltip");
                     int renderedRows = RenderedLineCount();
-                    int tipTop = Math.Max(0, Math.Min(Top + renderedRows - 1, console.BufferHeight - 1));
-                    console.SetCursorPosition(0, tipTop);
-                    // Move down 2 so we have 1 blank line between the menu and buffer.
-                    AdjustForPossibleScroll(toolTipLines);
-                    MoveCursorDown(2);
-                    console.Write(toolTipColor);
-                    console.Write(toolTip);
-                    ToolTipLines = toolTipLines;
+                    int tipTop = Top + renderedRows - 1;
+                    if (tipTop >= 0 && tipTop < console.BufferHeight)
+                    {
+                        console.SetCursorPosition(0, tipTop);
+                        // Move down 2 so we have 1 blank line between the menu and tooltip.
+                        AdjustForPossibleScroll(toolTipLines);
+                        MoveCursorDown(2);
+                        console.Write(toolTipColor);
+                        console.Write(toolTip);
+                        ToolTipLines = toolTipLines;
 
-                    console.Write(VTColorUtils.AnsiReset);
+                        console.Write(VTColorUtils.AnsiReset);
+                    }
                 }
 
                 RestoreCursor();
@@ -808,7 +1044,8 @@ namespace Microsoft.PowerShell
             {
                 if (UseDescriptionLayout)
                 {
-                    CurrentSelection = Math.Min(CurrentSelection + VisibleRows, MenuItems.Count - 1);
+                    int step = Math.Max(1, VisibleRows);
+                    CurrentSelection = Math.Min(CurrentSelection + step, MenuItems.Count - 1);
                 }
                 else
                 {
@@ -821,7 +1058,8 @@ namespace Microsoft.PowerShell
             {
                 if (UseDescriptionLayout)
                 {
-                    CurrentSelection = Math.Max(CurrentSelection - VisibleRows, 0);
+                    int step = Math.Max(1, VisibleRows);
+                    CurrentSelection = Math.Max(CurrentSelection - step, 0);
                 }
                 else
                 {
@@ -870,14 +1108,9 @@ namespace Microsoft.PowerShell
 
         private Menu CreateCompletionMenu(Collection<CompletionResult> matches)
         {
-            var bufferWidth = _console.BufferWidth;
             var maxItemWidth = matches.Count > 0 ? matches.Max(c => LengthInBufferCells(c.ListItemText)) : 0;
 
-            // Decide layout: description mode (single-column with inline tooltips) or grid mode
-            bool useDescriptionLayout = false;
-            int itemColWidth = 0;
-            int descColWidth = 0;
-
+            bool canUseDescriptions = false;
             if (Options.ShowToolTips)
             {
                 // File system completions (paths) should always use grid mode —
@@ -888,62 +1121,26 @@ namespace Microsoft.PowerShell
 
                 if (!allPaths)
                 {
-                    // Check if any item has a meaningful tooltip
-                    bool hasDescriptions = matches.Any(m =>
+                    canUseDescriptions = matches.Any(m =>
                     {
                         var tip = m.ToolTip?.Trim();
                         return !string.IsNullOrWhiteSpace(tip)
                             && !string.Equals(tip, m.ListItemText, StringComparison.OrdinalIgnoreCase)
                             && !string.Equals(tip, m.CompletionText, StringComparison.OrdinalIgnoreCase);
                     });
-
-                    if (hasDescriptions)
-                    {
-                        // Try description layout: item + gap + (description)
-                        // Item column: max item width + 2 for padding
-                        itemColWidth = Math.Min(maxItemWidth + 2, bufferWidth / 2);
-                        int remaining = bufferWidth - itemColWidth;
-
-                        // Need at least ~20 chars for a description to be useful
-                        if (remaining >= 20)
-                        {
-                            descColWidth = remaining;
-                            useDescriptionLayout = true;
-                        }
-                    }
                 }
             }
 
-            if (useDescriptionLayout)
+            var menu = new Menu
             {
-                return new Menu
-                {
-                    Singleton = this,
-                    UseDescriptionLayout = true,
-                    ItemColumnWidth = itemColWidth,
-                    DescColumnWidth = descColWidth,
-                    ColumnWidth = bufferWidth, // full width per row
-                    Columns = 1,
-                    Rows = matches.Count,
-                    MenuItems = matches,
-                };
-            }
-            else
-            {
-                // Grid mode (original logic)
-                var colWidth = Math.Min(maxItemWidth + 2, bufferWidth);
-                var columns = Math.Max(1, bufferWidth / colWidth);
+                Singleton = this,
+                MenuItems = matches,
+                MaxItemWidth = maxItemWidth,
+                CanUseDescriptions = canUseDescriptions,
+            };
 
-                return new Menu
-                {
-                    Singleton = this,
-                    UseDescriptionLayout = false,
-                    ColumnWidth = colWidth,
-                    Columns = columns,
-                    Rows = (matches.Count + columns - 1) / columns,
-                    MenuItems = matches,
-                };
-            }
+            menu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufferLines: 1, menuSelect: false);
+            return menu;
         }
 
         private Collection<CompletionResult> FilterCompletions(CommandCompletion completion, string completionFilter)
@@ -1004,24 +1201,8 @@ namespace Microsoft.PowerShell
             if (menuSelect)
             {
                 var endBufferPoint = ConvertOffsetToPoint(_buffer.Length);
-                menu.BufferLines = endBufferPoint.Y - _initialY + 1 + _options.ExtraPromptLineCount;
-
-                // Calculate how many rows we can fit on screen (leave room for the prompt)
-                int availableRows = _console.WindowHeight - menu.BufferLines - 1; // -1 for safety/indicator
-                if (availableRows < 1)
-                {
-                    // Can't even show 1 row — fall back to non-interactive
-                    menuSelect = false;
-                }
-                else
-                {
-                    // Enable paging: VisibleRows caps how many rows we draw
-                    menu.VisibleRows = Math.Min(availableRows, menu.Rows);
-                }
-            }
-
-            if (menuSelect)
-            {
+                int bufferLines = Math.Max(1, endBufferPoint.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                menu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufferLines, menuSelect: true);
                 MenuCompleteImpl(menu, completions);
             }
             else
@@ -1031,17 +1212,36 @@ namespace Microsoft.PowerShell
             }
         }
 
-        private static string GetMenuItem(string item, int columnWidth)
+        internal static string GetMenuItem(string item, int columnWidth)
         {
-            item = HandleNewlinesForPossibleCompletions(item);
-            var spacesNeeded = columnWidth - LengthInBufferCells(item);
-            if (spacesNeeded > 0)
+            if (columnWidth <= 0)
             {
-                item = item + Spaces(spacesNeeded);
+                return string.Empty;
             }
-            else if (spacesNeeded < 0)
+
+            item = HandleNewlinesForPossibleCompletions(item);
+            var cellLen = LengthInBufferCells(item);
+            if (cellLen < columnWidth)
             {
-                item = SubstringByCells(item, columnWidth - 3) + "...";
+                item = item + Spaces(columnWidth - cellLen);
+            }
+            else if (cellLen > columnWidth)
+            {
+                if (columnWidth <= 3)
+                {
+                    item = SubstringByCells(item, columnWidth);
+                }
+                else
+                {
+                    item = SubstringByCells(item, columnWidth - 3) + "...";
+                }
+
+                // Re-pad if a double-width character fell on the truncation boundary.
+                int truncatedLen = LengthInBufferCells(item);
+                if (truncatedLen < columnWidth)
+                {
+                    item = item + Spaces(columnWidth - truncatedLen);
+                }
             }
 
             return item;
@@ -1053,6 +1253,11 @@ namespace Microsoft.PowerShell
         /// </summary>
         private static string GetDescriptionText(CompletionResult item, int descColumnWidth)
         {
+            if (descColumnWidth <= 0)
+            {
+                return string.Empty;
+            }
+
             var toolTip = item.ToolTip?.Trim();
 
             // Check if tooltip adds information
@@ -1074,12 +1279,11 @@ namespace Microsoft.PowerShell
 
             if (formattedLen > descColumnWidth)
             {
-                // Truncate
                 formatted = SubstringByCells(formatted, descColumnWidth - 3) + "...";
-                formattedLen = descColumnWidth;
+                formattedLen = LengthInBufferCells(formatted);
             }
 
-            int padding = descColumnWidth - formattedLen;
+            int padding = Math.Max(0, descColumnWidth - formattedLen);
             // Right-align: put padding on the left
             string result = Spaces(padding) + "\x1b[90m" + formatted + VTColorUtils.AnsiReset;
             return result;
@@ -1117,21 +1321,6 @@ namespace Microsoft.PowerShell
 
             while (processingKeys)
             {
-                // Recalculate VisibleRows in case the terminal was resized (font change, window resize)
-                {
-                    var endBuf = ConvertOffsetToPoint(_buffer.Length);
-                    menu.BufferLines = endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount;
-                    int availableRows = _console.WindowHeight - menu.BufferLines - 1;
-                    if (availableRows < 1) availableRows = 1;
-                    int newVisibleRows = Math.Min(availableRows, menu.Rows);
-                    if (newVisibleRows != menu.VisibleRows)
-                    {
-                        menu.VisibleRows = newVisibleRows;
-                        menu.EnsureSelectionVisible();
-                        _scrollChanged = true;
-                    }
-                }
-
                 if (menu.CurrentSelection != previousSelection)
                 {
                     var currentMenuItem = menu.CurrentMenuItem;
@@ -1144,63 +1333,63 @@ namespace Microsoft.PowerShell
 
                     // set mark to the end of UserCompletion but in real completion (because of .\ and so on)
                     _mark = completions.ReplacementIndex + curPos + userCompletionText.Length;
+
+                    int initialYBeforeReplace = _initialY;
                     DoReplacementForCompletion(currentMenuItem, completions);
+                    int replaceScroll = initialYBeforeReplace - _initialY;
+                    if (replaceScroll > 0)
+                    {
+                        menu.NotifyExternalScroll(replaceScroll);
+                    }
 
                     ExchangePointAndMark();
+
+                    // Recompute layout & paging AFTER replacement (and on any terminal resize) so a
+                    // wrapped command line or smaller terminal never pushes the prompt off-screen.
+                    var endOfCommandLine = ConvertOffsetToPoint(_buffer.Length);
+                    var topAdjustment = previousSelection == -1 ? 0 : (endOfCommandLine.Y + 1) - menu.Top;
+                    int oldInitialY = _initialY;
+                    int bufferLines = Math.Max(1, endOfCommandLine.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                    bool layoutChanged = menu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufferLines, menuSelect: true);
 
                     if (previousSelection == -1)
                     {
                         completions.CurrentMatchIndex = 0;
                         menu.DrawMenu(null, menuSelect: true);
-                    }
-                    else if (_scrollChanged)
-                    {
-                        // Scroll position changed — full redraw needed
-                        menu.DrawMenu(null, menuSelect: true);
                         _scrollChanged = false;
                     }
-                    else
+                    else if (_scrollChanged || layoutChanged || topAdjustment != 0)
                     {
-                        // After replacement, the menu might be misplaced from the command line
-                        // getting shorter or longer.
-                        var endOfCommandLine = ConvertOffsetToPoint(_buffer.Length);
-                        var topAdjustment = (endOfCommandLine.Y + 1) - menu.Top;
-                        int oldInitialY = _initialY;
+                        // Scroll position, terminal/buffer layout, or menu Top changed — full redraw needed
+                        menu.DrawMenu(null, menuSelect: true);
+                        _scrollChanged = false;
 
-                        if (topAdjustment != 0)
-                        {
-                            menu.DrawMenu(null, menuSelect: true);
-                        }
                         if (topAdjustment > 0)
                         {
                             // Render did not clear the rest of the command line which flowed
-                            // into the menu, so we must do that here.
+                            // into the previous menu's first row, so erase to end-of-line here.
                             menu.SaveCursor();
 
                             if (oldInitialY > _initialY)
                             {
-                                // Scrolling happened when drawing the menu, so we need to adjust
-                                // this point as it was calculated before drawing the menu.
                                 endOfCommandLine.Y -= oldInitialY - _initialY;
                             }
 
-                            endOfCommandLine.Y = Math.Max(0, Math.Min(endOfCommandLine.Y, _console.BufferHeight - 1));
-                            endOfCommandLine.X = Math.Max(0, Math.Min(endOfCommandLine.X, _console.BufferWidth - 1));
-
-                            _console.SetCursorPosition(endOfCommandLine.X, endOfCommandLine.Y);
-                            _console.Write(Spaces(_console.BufferWidth - endOfCommandLine.X));
+                            if (endOfCommandLine.Y >= 0 && endOfCommandLine.Y < _console.BufferHeight &&
+                                endOfCommandLine.X >= 0 && endOfCommandLine.X < _console.BufferWidth)
+                            {
+                                _console.SetCursorPosition(endOfCommandLine.X, endOfCommandLine.Y);
+                                _console.BlankRestOfLine();
+                            }
                             menu.RestoreCursor();
                         }
-
+                    }
+                    else
+                    {
                         if (menu.ToolTipLines > 0)
                         {
-                            // Erase previous tooltip, taking into account if the menu moved up/down.
-                            int renderedCount = menu.UseDescriptionLayout
-                                ? Math.Min(menu.VisibleRows > 0 ? menu.VisibleRows : menu.Rows, menu.Rows)
-                                : menu.Rows;
-                            int blankTop = Math.Max(0, Math.Min(menu.Top + renderedCount, _console.BufferHeight - 1));
-                            int blankCount = -topAdjustment + menu.ToolTipLines;
-                            if (blankCount > 0) WriteBlankLines(blankTop, blankCount);
+                            ClearScreenLines(menu.Top + menu.RenderedLineCount(), menu.ToolTipLines);
+                            menu.ToolTipLines = 0;
                         }
 
                         menu.UpdateMenuSelection(
@@ -1210,13 +1399,34 @@ namespace Microsoft.PowerShell
                             Options._emphasisColor);
                     }
 
-                    menu.UpdateMenuSelection(
-                        menu.CurrentSelection,
-                        select: true,
-                        Options.ShowToolTips,
-                        Options._emphasisColor);
+                    if (menu.VisibleRows > 0)
+                    {
+                        menu.UpdateMenuSelection(
+                            menu.CurrentSelection,
+                            select: true,
+                            Options.ShowToolTips,
+                            Options._emphasisColor);
+                    }
 
                     previousSelection = menu.CurrentSelection;
+                }
+                else
+                {
+                    // Even if selection didn't change (e.g. single-item wrap or resize), check layout.
+                    var endOfCommandLine = ConvertOffsetToPoint(_buffer.Length);
+                    int bufferLines = Math.Max(1, endOfCommandLine.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                    if (menu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufferLines, menuSelect: true))
+                    {
+                        menu.DrawMenu(null, menuSelect: true);
+                        if (menu.VisibleRows > 0)
+                        {
+                            menu.UpdateMenuSelection(
+                                menu.CurrentSelection,
+                                select: true,
+                                Options.ShowToolTips,
+                                Options._emphasisColor);
+                        }
+                    }
                 }
 
                 var nextKey = ReadKey();
@@ -1276,6 +1486,9 @@ namespace Microsoft.PowerShell
                         if (pos >= 0)
                         {
                             newMenu = menuStack.Pop();
+                            var endBuf = ConvertOffsetToPoint(_buffer.Length);
+                            int bufLines = Math.Max(1, endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                            newMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
                             newMenu.DrawMenu(menu, menuSelect: true);
 
                             menu = newMenu;
@@ -1342,9 +1555,9 @@ namespace Microsoft.PowerShell
                         if (newMatches.Count > 0)
                         {
                             var newMenu = CreateCompletionMenu(newMatches);
-                            // Propagate paging state from the current menu
-                            newMenu.BufferLines = menu.BufferLines;
-                            newMenu.VisibleRows = Math.Min(menu.VisibleRows > 0 ? menu.VisibleRows : newMenu.Rows, newMenu.Rows);
+                            var endBuf = ConvertOffsetToPoint(_buffer.Length);
+                            int bufLines = Math.Max(1, endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                            newMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
 
                             newMenu.DrawMenu(menu, menuSelect: true);
                             previousSelection = -1;

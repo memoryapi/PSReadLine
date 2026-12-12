@@ -1,0 +1,414 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Management.Automation;
+using System.Management.Automation.Language;
+using System.Management.Automation.Runspaces;
+using System.Management.Automation.Subsystem.Prediction;
+using System.Reflection;
+using System.Text;
+using System.Threading.Tasks;
+using Microsoft.PowerShell;
+using Microsoft.PowerShell.Internal;
+using Xunit;
+
+namespace Test
+{
+    public class SmallTerminalCompletionTest
+    {
+        private sealed class VirtualScreenConsole : TestConsole, IConsole
+        {
+            private readonly Queue<ConsoleKeyInfo> _keys = new Queue<ConsoleKeyInfo>();
+            private readonly char[,] _cells;
+            private readonly Action _onKeyDequeued;
+
+            public int ScrollCount { get; private set; }
+            public new int CursorLeft { get; set; }
+            public new int CursorTop { get; set; }
+            public new int CursorSize { get; set; } = 25;
+            public new bool CursorVisible { get; set; } = true;
+            public new int BufferWidth { get; set; }
+            public new int BufferHeight { get; set; }
+            public new int WindowWidth { get; set; }
+            public new int WindowHeight { get; set; }
+            public new int WindowTop { get; set; }
+            public new ConsoleColor BackgroundColor { get; set; } = ConsoleColor.Black;
+            public new ConsoleColor ForegroundColor { get; set; } = ConsoleColor.Gray;
+            public new Encoding OutputEncoding { get; set; } = Encoding.UTF8;
+            public new bool KeyAvailable => _keys.Count > 0;
+
+            public VirtualScreenConsole(int width, int height, Action onKeyDequeued = null)
+                : base(width, height, mimicScrolling: false)
+            {
+                BufferWidth = WindowWidth = width;
+                BufferHeight = WindowHeight = height;
+                _cells = new char[height, width];
+                _onKeyDequeued = onKeyDequeued;
+                Clear();
+            }
+
+            public new void Clear()
+            {
+                for (int r = 0; r < BufferHeight; r++)
+                    for (int c = 0; c < BufferWidth; c++)
+                        _cells[r, c] = ' ';
+                CursorLeft = 0;
+                CursorTop = 0;
+                ScrollCount = 0;
+            }
+
+            public void EnqueueKey(ConsoleKeyInfo key) => _keys.Enqueue(key);
+
+            public new ConsoleKeyInfo ReadKey()
+            {
+                if (_keys.Count == 0)
+                    return new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+                var k = _keys.Dequeue();
+                _onKeyDequeued?.Invoke();
+                return k;
+            }
+
+            public string GetRow(int row)
+            {
+                var sb = new StringBuilder(BufferWidth);
+                for (int c = 0; c < BufferWidth; c++) sb.Append(_cells[row, c]);
+                return sb.ToString();
+            }
+
+            public new void SetWindowPosition(int left, int top) { WindowTop = top; }
+
+            public new void SetCursorPosition(int left, int top)
+            {
+                if (left < 0 || left >= BufferWidth)
+                    throw new ArgumentOutOfRangeException(nameof(left), $"left={left} out of [0,{BufferWidth})");
+                if (top < 0 || top >= BufferHeight)
+                    throw new ArgumentOutOfRangeException(nameof(top), $"top={top} out of [0,{BufferHeight})");
+                CursorLeft = left;
+                CursorTop = top;
+            }
+
+            public new void WriteLine(string s)
+            {
+                Write(s);
+                Write("\n");
+            }
+
+            public new void Write(string s)
+            {
+                if (string.IsNullOrEmpty(s)) return;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char ch = s[i];
+                    if (ch == '\x1b' && i + 1 < s.Length && s[i + 1] == '[')
+                    {
+                        i += 2;
+                        while (i < s.Length && !(s[i] >= '@' && s[i] <= '~')) i++;
+                        continue;
+                    }
+                    if (ch == '\r')
+                    {
+                        CursorLeft = 0;
+                        continue;
+                    }
+                    if (ch == '\n')
+                    {
+                        CursorLeft = 0;
+                        CursorTop++;
+                        if (CursorTop >= BufferHeight)
+                        {
+                            ScrollUpOne();
+                            CursorTop = BufferHeight - 1;
+                        }
+                        continue;
+                    }
+
+                    _cells[CursorTop, CursorLeft] = ch;
+                    CursorLeft++;
+                    if (CursorLeft >= BufferWidth)
+                    {
+                        // Simulate strict terminal auto-wrap on writing the last column
+                        CursorLeft = 0;
+                        CursorTop++;
+                        if (CursorTop >= BufferHeight)
+                        {
+                            ScrollUpOne();
+                            CursorTop = BufferHeight - 1;
+                        }
+                    }
+                }
+            }
+
+            public new void BlankRestOfLine()
+            {
+                for (int c = CursorLeft; c < BufferWidth; c++)
+                {
+                    _cells[CursorTop, c] = ' ';
+                }
+            }
+
+            private void ScrollUpOne()
+            {
+                ScrollCount++;
+                for (int r = 1; r < BufferHeight; r++)
+                    for (int c = 0; c < BufferWidth; c++)
+                        _cells[r - 1, c] = _cells[r, c];
+                for (int c = 0; c < BufferWidth; c++)
+                    _cells[BufferHeight - 1, c] = ' ';
+            }
+        }
+
+        private sealed class FakeCompleter : IPSConsoleReadLineMockableMethods
+        {
+            private readonly Func<string, int, CommandCompletion> _complete;
+            public FakeCompleter(Func<string, int, CommandCompletion> complete) => _complete = complete;
+
+            public void Ding() { }
+            public CommandCompletion CompleteInput(string input, int cursorIndex, Hashtable options, PowerShell powershell)
+                => _complete(input, cursorIndex);
+            public bool RunspaceIsRemote(Runspace runspace) => false;
+            public Task<List<PredictionResult>> PredictInputAsync(Ast ast, Token[] tokens) => Task.FromResult<List<PredictionResult>>(null);
+            public void OnCommandLineAccepted(IReadOnlyList<string> history) { }
+            public void OnCommandLineExecuted(string commandLine, bool success) { }
+            public void OnSuggestionDisplayed(Guid predictorId, uint session, int countOrIndex) { }
+            public void OnSuggestionAccepted(Guid predictorId, uint session, string suggestionText) { }
+            public void RenderFullHelp(string content, string regexPatternToScrollTo) { }
+            public object GetDynamicHelpContent(string commandName, string parameterName, bool isFullHelp) => null;
+        }
+
+        private static string RunMenuScenario(
+            int width,
+            int height,
+            string prompt,
+            Collection<CompletionResult> matches,
+            params ConsoleKeyInfo[] keys)
+        {
+            return RunMenuScenario(width, height, prompt, matches, out _, keys);
+        }
+
+        private static string RunMenuScenario(
+            int width,
+            int height,
+            string prompt,
+            Collection<CompletionResult> matches,
+            out VirtualScreenConsole screen,
+            params ConsoleKeyInfo[] keys)
+        {
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var singleton = singletonField.GetValue(null);
+
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+
+            screen = new VirtualScreenConsole(width, height);
+            screen.Write(prompt);
+            foreach (var k in keys) screen.EnqueueKey(k);
+
+            var completer = new FakeCompleter((input, cursor) =>
+            {
+                int spaceIdx = input.LastIndexOf(' ');
+                int repIdx = spaceIdx >= 0 ? spaceIdx + 1 : 0;
+                return new CommandCompletion(matches, -1, repIdx, input.Length - repIdx);
+            });
+
+            try
+            {
+                consoleField.SetValue(singleton, screen);
+                mockField.SetValue(singleton, completer);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, ShowToolTips = true });
+                PSConsoleReadLine.SetKeyHandler(new[] { "Tab" }, PSConsoleReadLine.MenuComplete, "", "");
+
+                return PSConsoleReadLine.ReadLine(runspace: null, engineIntrinsics: null, lastRunStatus: true);
+            }
+            finally
+            {
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
+            }
+        }
+
+        [Fact]
+        public void MenuComplete_SmallTerminalGrid_PreservesPromptWithZeroScrollAndCleanClear()
+        {
+            var matches = new Collection<CompletionResult>();
+            for (int i = 0; i < 8; i++)
+            {
+                matches.Add(new CompletionResult($"item{i}", $"item{i}", CompletionResultType.ProviderItem, $"item{i}"));
+            }
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var down = new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false);
+            var up = new ConsoleKeyInfo('\0', ConsoleKey.UpArrow, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+            // 20x4 terminal: row 0 = prompt, rows 1-2 = visible items, row 3 = "…and N more rows"
+            var result = RunMenuScenario(
+                width: 20,
+                height: 4,
+                prompt: "PS> ",
+                matches: matches,
+                out var screen,
+                new ConsoleKeyInfo('c', ConsoleKey.C, false, false, false),
+                new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false),
+                tab,
+                down, down, down, down, down, down, down,
+                up, up,
+                enter);
+
+            Assert.Equal("c item5", result);
+            // Only the final AcceptLine "\n" at row 0→1 should occur; 0 buffer scroll-ups!
+            Assert.Equal(0, screen.ScrollCount);
+            Assert.StartsWith("PS> c item5", screen.GetRow(0));
+            // Every row below the prompt must be cleanly erased after MenuComplete exits.
+            for (int r = 1; r < 4; r++)
+            {
+                Assert.True(string.IsNullOrWhiteSpace(screen.GetRow(r)), $"Row {r} had leftover text: '{screen.GetRow(r)}'");
+            }
+        }
+
+        [Fact]
+        public void MenuComplete_SmallTerminalDescriptionLayout_PreservesPromptOnScrollAndEscape()
+        {
+            var matches = new Collection<CompletionResult>();
+            for (int i = 0; i < 8; i++)
+            {
+                matches.Add(new CompletionResult(
+                    $"--opt-{i}",
+                    $"--opt-{i}",
+                    CompletionResultType.ParameterName,
+                    $"Long description for option number {i}"));
+            }
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var down = new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false);
+            var esc = new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+            // 36x5 triggers description layout (usable width 35 >= 28) with paging across 8 items
+            var result = RunMenuScenario(
+                width: 36,
+                height: 5,
+                prompt: "PS> ",
+                matches: matches,
+                out var screen,
+                new ConsoleKeyInfo('g', ConsoleKey.G, false, false, false),
+                new ConsoleKeyInfo(' ', ConsoleKey.Spacebar, false, false, false),
+                tab,
+                down, down, down, down, down, down, down,
+                esc,
+                enter);
+
+            Assert.Equal("g ", result);
+            Assert.Equal(0, screen.ScrollCount);
+            Assert.StartsWith("PS> g ", screen.GetRow(0));
+            for (int r = 1; r < 5; r++)
+            {
+                Assert.True(string.IsNullOrWhiteSpace(screen.GetRow(r)), $"Row {r} had leftover text: '{screen.GetRow(r)}'");
+            }
+        }
+
+        [Fact]
+        public void MenuComplete_UltraShortTerminal_2RowsAnd1Row_NeverLosesPrompt()
+        {
+            var matches = new Collection<CompletionResult>
+            {
+                new CompletionResult("alpha", "alpha", CompletionResultType.Command, "First command"),
+                new CompletionResult("bravo", "bravo", CompletionResultType.Command, "Second command"),
+                new CompletionResult("charlie", "charlie", CompletionResultType.Command, "Third command"),
+            };
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var down = new ConsoleKeyInfo('\0', ConsoleKey.DownArrow, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+            // Height = 2: 1 prompt row + 1 menu row (no "…and" indicator)
+            var result2 = RunMenuScenario(
+                width: 16,
+                height: 2,
+                prompt: "PS> ",
+                matches: matches,
+                out var screen2,
+                tab, down, enter);
+
+            Assert.Equal("bravo", result2);
+            Assert.Equal(0, screen2.ScrollCount);
+            Assert.StartsWith("PS> bravo", screen2.GetRow(0));
+            Assert.True(string.IsNullOrWhiteSpace(screen2.GetRow(1)), $"Row 1 leftover: '{screen2.GetRow(1)}'");
+
+            // Height = 1: 0 menu rows available — inline completion without dumping completions or duplicating prompt
+            var result1 = RunMenuScenario(
+                width: 16,
+                height: 1,
+                prompt: "PS> ",
+                matches: matches,
+                out var screen1,
+                tab, down, enter);
+
+            Assert.Equal("bravo", result1);
+            // Only 1 scroll from AcceptLine's final "\n" on a 1-row screen
+            Assert.Equal(1, screen1.ScrollCount);
+        }
+
+        [Theory]
+        [InlineData(10, 0, 0, false)]
+        [InlineData(10, -2, 0, false)]
+        [InlineData(10, 1, 1, false)]
+        [InlineData(10, 2, 1, true)]
+        [InlineData(10, 5, 4, true)]
+        [InlineData(10, 10, 10, false)]
+        [InlineData(10, 20, 10, false)]
+        [InlineData(1, 1, 1, false)]
+        [InlineData(0, 5, 0, false)]
+        public void ComputeMenuPaging_NeverExceedsAvailableHeight(
+            int totalRows,
+            int availableHeight,
+            int expectedVisibleRows,
+            bool expectedAllowMore)
+        {
+            PSConsoleReadLine.ComputeMenuPaging(totalRows, availableHeight, out int visibleRows, out bool allowMore);
+
+            Assert.Equal(expectedVisibleRows, visibleRows);
+            Assert.Equal(expectedAllowMore, allowMore);
+
+            int maxLinesUsed = visibleRows + (allowMore ? 1 : 0);
+            if (availableHeight > 0)
+            {
+                Assert.True(maxLinesUsed <= availableHeight, $"Rendered lines ({maxLinesUsed}) exceeded available height ({availableHeight})");
+            }
+            else
+            {
+                Assert.Equal(0, maxLinesUsed);
+            }
+        }
+
+        [Theory]
+        [InlineData(1, 1)]
+        [InlineData(2, 1)]
+        [InlineData(10, 9)]
+        [InlineData(80, 79)]
+        public void GetUsableMenuRowWidth_LeavesRightEdgeMargin(int bufferWidth, int expectedUsable)
+        {
+            Assert.Equal(expectedUsable, PSConsoleReadLine.GetUsableMenuRowWidth(bufferWidth));
+        }
+
+        [Theory]
+        [InlineData("git-status", 0, 0)]
+        [InlineData("git-status", 1, 1)]
+        [InlineData("git-status", 2, 2)]
+        [InlineData("git-status", 3, 3)]
+        [InlineData("git-status", 4, 4)]
+        [InlineData("git-status", 8, 8)]
+        [InlineData("git", 8, 8)]
+        [InlineData("a\nb\nc", 6, 6)]
+        public void GetMenuItem_AlwaysMatchesRequestedCellWidthWithoutThrowing(
+            string input,
+            int columnWidth,
+            int expectedCells)
+        {
+            string formatted = PSConsoleReadLine.GetMenuItem(input, columnWidth);
+            Assert.Equal(expectedCells, PSConsoleReadLine.LengthInBufferCells(formatted));
+        }
+    }
+}

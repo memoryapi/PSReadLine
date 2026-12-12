@@ -30,11 +30,7 @@ namespace Microsoft.PowerShell
                     Top -= scrollCnt;
                     _singleton._initialY -= scrollCnt;
                     _savedCursorTop -= scrollCnt;
-
-                    // Clamp to prevent negative positions after heavy scrolling
-                    if (Top < 0) Top = 0;
-                    if (_singleton._initialY < 0) _singleton._initialY = 0;
-                    if (_savedCursorTop < 0) _savedCursorTop = 0;
+                    OnScrolled(scrollCnt);
                 }
             }
 
@@ -47,12 +43,12 @@ namespace Microsoft.PowerShell
                     Top -= scrollCnt;
                     _singleton._initialY -= scrollCnt;
                     _savedCursorTop -= scrollCnt;
-
-                    // Clamp to prevent negative positions after heavy scrolling
-                    if (Top < 0) Top = 0;
-                    if (_singleton._initialY < 0) _singleton._initialY = 0;
-                    if (_savedCursorTop < 0) _savedCursorTop = 0;
+                    OnScrolled(scrollCnt);
                 }
+            }
+
+            protected virtual void OnScrolled(int scrollCnt)
+            {
             }
 
             protected void MoveCursorToStartDrawingPosition(IConsole console)
@@ -63,20 +59,23 @@ namespace Microsoft.PowerShell
                 // otherwise its value would be corrupted and cause rendering issue.
                 Top = bufferEndPoint.Y + 1;
 
-                if (bufferEndPoint.Y == console.BufferHeight)
+                if (bufferEndPoint.Y >= console.BufferHeight)
                 {
                     // The input happens to end at the very last cell of the current buffer, so 'bufferEndPoint' is pointing to
                     // the first cell at one line below the current buffer, and thus we need to scroll up the buffer.
-                    console.SetCursorPosition(console.BufferWidth - 1, console.BufferHeight - 1);
-                    // We scroll the buffer by 2 lines here, so the cursor is placed at the start of the first line after 'bufferEndPoint'.
-                    MoveCursorDown(2);
-                    bufferEndPoint.Y -= 2;
-                    AdjustForActualScroll(2);
+                    int extraLines = bufferEndPoint.Y - console.BufferHeight + 2;
+                    console.SetCursorPosition(Math.Max(0, console.BufferWidth - 1), Math.Max(0, console.BufferHeight - 1));
+                    // Scroll the buffer so the cursor is placed at the start of the first line after 'bufferEndPoint'.
+                    MoveCursorDown(extraLines);
+                    bufferEndPoint.Y -= extraLines;
+                    AdjustForActualScroll(extraLines);
                 }
                 else
                 {
-                    // Move the cursor to the end of our input.
-                    console.SetCursorPosition(bufferEndPoint.X, bufferEndPoint.Y);
+                    // Move the cursor to the end of our input (clamped safely for small/resized buffers).
+                    int clampedX = Math.Max(0, Math.Min(bufferEndPoint.X, console.BufferWidth - 1));
+                    int clampedY = Math.Max(0, Math.Min(bufferEndPoint.Y, console.BufferHeight - 1));
+                    console.SetCursorPosition(clampedX, clampedY);
                     // Move cursor to the start of the first line after our input (after 'bufferEndPoint').
                     AdjustForPossibleScroll(1);
                     MoveCursorDown(1);
