@@ -761,27 +761,19 @@ namespace Test
 
             var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
             var ctrlW = new ConsoleKeyInfo('\x17', ConsoleKey.W, false, false, true);
+            var ctrlU = new ConsoleKeyInfo('\x15', ConsoleKey.U, false, false, true);
+            var bs = new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false);
             var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
             static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, ConsoleKey.A, false, false, false);
 
-            // 1. Open menu, filter with "pr" (matches prefix "proton-vpn.nix"), then press Ctrl+W:
-            //    Cursor must be at the end so UnixWordRubout/BackwardKillWord deletes the whole token with zero leftover "oton-vpn.nix".
-            var resultCtrlW = RunMenuScenario(
-                width: 90,
-                height: 8,
-                prompt: "PS> ",
-                matches: pathMatches,
-                out var screenCtrlW,
-                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
-                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
-                tab,
-                Key('p'), Key('r'),
-                ctrlW,
-                enter);
-            Assert.Equal("nvim ", resultCtrlW);
+            // 0. Backward filter word kill boundaries.
+            Assert.Equal(0, PSConsoleReadLine.ComputeBackwardKillFilterLength("proton", PSConsoleReadLineOptions.DefaultWordDelimiters));
+            Assert.Equal(7, PSConsoleReadLine.ComputeBackwardKillFilterLength("proton-vpn", PSConsoleReadLineOptions.DefaultWordDelimiters));
+            Assert.Equal(0, PSConsoleReadLine.ComputeBackwardKillFilterLength("proton-", PSConsoleReadLineOptions.DefaultWordDelimiters));
+            Assert.Equal(4, PSConsoleReadLine.ComputeBackwardKillFilterLength("foo bar", PSConsoleReadLineOptions.DefaultWordDelimiters));
 
-            // 2. Typing a non-matching word char ('x') on a prefix match truncates to initialPrefix + filterQuery + 'x'
-            var resultNewFile = RunMenuScenario(
+            // 1. Unfiltered Ctrl+W exits the menu and deletes the full completed token (no leftover tail).
+            var resultUnfilteredCtrlW = RunMenuScenario(
                 width: 90,
                 height: 8,
                 prompt: "PS> ",
@@ -790,11 +782,66 @@ namespace Test
                 Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
                 Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
                 tab,
-                Key('p'), Key('r'), Key('x'),
+                ctrlW,
                 enter);
-            Assert.Equal("nvim modules/applications/prx", resultNewFile);
+            Assert.Equal("nvim ", resultUnfilteredCtrlW);
 
-            // 3. Typing a delimiter ('=') on a filtered flag keeps the full selected flag and appends '='
+            // 2. While filtering, Ctrl+W deletes the last filter word inside the menu; clearing the
+            //    filter restores all items so Tab can pick the second item.
+            var resultFilteredCtrlW = RunMenuScenario(
+                width: 90,
+                height: 8,
+                prompt: "PS> ",
+                matches: pathMatches,
+                out _,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
+                tab,
+                Key('p'), Key('r'), Key('o'), Key('t'), Key('o'), Key('n'), Key('-'), Key('v'), Key('p'), Key('n'),
+                ctrlW, // removes "vpn" -> filter "proton-"
+                ctrlW, // removes "proton-" -> filter "" (all items restored)
+                tab,   // moves selection to audio-production.nix
+                enter, // accepts audio-production.nix
+                enter);
+            Assert.Equal("nvim modules/applications/audio-production.nix", resultFilteredCtrlW);
+
+            // 3. Typing past 1 match into 0 matches stays in the menu (no silent accept + glued 'z'),
+            //    Enter on 0 matches dings without accepting, and Backspace immediately recovers the match.
+            var resultZeroMatchRecover = RunMenuScenario(
+                width: 90,
+                height: 8,
+                prompt: "PS> ",
+                matches: pathMatches,
+                out _,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
+                tab,
+                Key('p'), Key('r'), Key('o'), Key('t'), Key('o'), Key('n'),
+                Key('z'), // 0 matches -> stays in menu showing filter: protonz (0)
+                enter,    // ignored/dings while 0 matches
+                bs,       // back to filter: proton (1) -> proton-vpn.nix
+                enter,    // accepts proton-vpn.nix
+                enter);
+            Assert.Equal("nvim modules/applications/proton-vpn.nix", resultZeroMatchRecover);
+
+            // 4. Ctrl+U clears the entire filter (even from 0 matches) back to the unfiltered menu.
+            var resultCtrlU = RunMenuScenario(
+                width: 90,
+                height: 8,
+                prompt: "PS> ",
+                matches: pathMatches,
+                out _,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
+                tab,
+                Key('p'), Key('r'), Key('z'), // 0 matches
+                ctrlU,                        // clears filter -> unfiltered menu
+                tab,                          // moves to audio-production.nix
+                enter,
+                enter);
+            Assert.Equal("nvim modules/applications/audio-production.nix", resultCtrlU);
+
+            // 5. Typing an explicit delimiter ('=') on a filtered flag accepts the full flag and appends '='.
             var flagMatches = new Collection<CompletionResult>
             {
                 new CompletionResult("--all", "--all", CompletionResultType.ParameterName, "show hidden files"),

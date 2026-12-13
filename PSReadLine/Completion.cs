@@ -665,9 +665,10 @@ namespace Microsoft.PowerShell
             /// </summary>
             internal int RenderedLineCount()
             {
+                bool hasFilterIndicator = !string.IsNullOrEmpty(FilterQuery) && AllowFilterFooter;
                 if (VisibleRows <= 0)
                 {
-                    return 0;
+                    return hasFilterIndicator ? 1 : 0;
                 }
 
                 bool paging = VisibleRows < Rows;
@@ -675,7 +676,6 @@ namespace Microsoft.PowerShell
                 int endRow = paging ? Math.Min(ScrollTop + VisibleRows, Rows) : Rows;
                 int drawnRows = Math.Max(0, endRow - startRow);
                 bool hasMoreIndicator = paging && AllowMoreIndicator && (endRow < Rows);
-                bool hasFilterIndicator = !string.IsNullOrEmpty(FilterQuery) && AllowFilterFooter;
                 return drawnRows + ((hasMoreIndicator || hasFilterIndicator) ? 1 : 0);
             }
 
@@ -704,7 +704,8 @@ namespace Microsoft.PowerShell
                     oldEndRow = LastRenderedTop + LastRenderedLines + ToolTipLines;
                 }
 
-                if (menuSelect && VisibleRows <= 0)
+                bool hasFilterFooterOnly = menuSelect && !string.IsNullOrEmpty(FilterQuery) && AllowFilterFooter;
+                if (menuSelect && VisibleRows <= 0 && !hasFilterFooterOnly)
                 {
                     // Not enough vertical space to render any menu rows without pushing the prompt off-screen.
                     if (oldEndRow > oldStartRow)
@@ -1283,23 +1284,30 @@ namespace Microsoft.PowerShell
                     m => m.CompletionText[0] == matches[0].CompletionText[0]));
         }
 
-        private int ComputePrefixTruncationLength(CompletionResult currentMenuItem, string userCompletionText)
-        {
-            int textLen = currentMenuItem.CompletionText.Length;
-            if (userCompletionText.Length == 0)
-            {
-                return (textLen > 0 && (IsSingleQuote(currentMenuItem.CompletionText[0]) || IsDoubleQuote(currentMenuItem.CompletionText[0]))) ? 1 : 0;
-            }
-
-            int pos = FindUserCompletionTextPosition(currentMenuItem, userCompletionText);
-            return pos >= 0 ? Math.Min(pos + userCompletionText.Length, textLen) : -1;
-        }
-
         private static bool IsMenuExitDelimiter(char c)
         {
             return c == '=' || c == ';' || c == '|' || c == '&' ||
                    c == '>' || c == '<' || c == ',' || c == ':' ||
                    c == ')' || c == ']' || c == '}';
+        }
+
+        internal static int ComputeBackwardKillFilterLength(string filterQuery, string wordDelimiters)
+        {
+            if (string.IsNullOrEmpty(filterQuery))
+            {
+                return 0;
+            }
+
+            int i = filterQuery.Length - 1;
+            while (i >= 0 && (char.IsWhiteSpace(filterQuery[i]) || (wordDelimiters != null && wordDelimiters.IndexOf(filterQuery[i]) >= 0)))
+            {
+                i--;
+            }
+            while (i >= 0 && !char.IsWhiteSpace(filterQuery[i]) && (wordDelimiters == null || wordDelimiters.IndexOf(filterQuery[i]) < 0))
+            {
+                i--;
+            }
+            return i + 1;
         }
 
         private int FindUserCompletionTextPosition(CompletionResult match, string userCompletionText)
@@ -1481,15 +1489,42 @@ namespace Microsoft.PowerShell
 
             var initialPrefix = userCompletionText;
             var filterQuery = string.Empty;
-            var userInitialCompletionLength = userCompletionText.Length;
 
             bool processingKeys = true;
             int previousSelection = -1;
             bool _scrollChanged = false;
 
+            void PopFilterCharacters(int count)
+            {
+                int popCount = Math.Min(count, filterQuery.Length);
+                if (popCount <= 0)
+                {
+                    return;
+                }
+
+                Menu targetMenu = null;
+                for (int p = 0; p < popCount && menuStack.Count > 1; p++)
+                {
+                    targetMenu = menuStack.Pop();
+                }
+
+                filterQuery = filterQuery.Substring(0, filterQuery.Length - popCount);
+                userCompletionText = initialPrefix + filterQuery;
+
+                if (targetMenu != null)
+                {
+                    var endBuf = ConvertOffsetToPoint(_buffer.Length);
+                    int bufLines = Math.Max(1, endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount);
+                    targetMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
+                    targetMenu.DrawMenu(menu, menuSelect: true);
+                    menu = targetMenu;
+                    previousSelection = -1;
+                }
+            }
+
             while (processingKeys)
             {
-                if (menu.CurrentSelection != previousSelection)
+                if (menu.MenuItems.Count > 0 && menu.CurrentSelection != previousSelection)
                 {
                     var currentMenuItem = menu.CurrentMenuItem;
 
@@ -1580,7 +1615,7 @@ namespace Microsoft.PowerShell
                     if (menu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufferLines, menuSelect: true))
                     {
                         menu.DrawMenu(null, menuSelect: true);
-                        if (menu.VisibleRows > 0)
+                        if (menu.MenuItems.Count > 0 && menu.VisibleRows > 0)
                         {
                             menu.UpdateMenuSelection(
                                 menu.CurrentSelection,
@@ -1592,21 +1627,39 @@ namespace Microsoft.PowerShell
                 }
 
                 var nextKey = ReadKey();
-                if (nextKey == Keys.RightArrow) { menu.MoveRight(); _scrollChanged = menu.EnsureSelectionVisible(); }
-                else if (nextKey == Keys.LeftArrow) { menu.MoveLeft(); _scrollChanged = menu.EnsureSelectionVisible(); }
-                else if (nextKey == Keys.DownArrow) { menu.MoveDown(); _scrollChanged = menu.EnsureSelectionVisible(); }
-                else if (nextKey == Keys.UpArrow) { menu.MoveUp(); _scrollChanged = menu.EnsureSelectionVisible(); }
-                else if (nextKey == Keys.PageDown) { menu.MovePageDown(); _scrollChanged = menu.EnsureSelectionVisible(); }
-                else if (nextKey == Keys.PageUp) { menu.MovePageUp(); _scrollChanged = menu.EnsureSelectionVisible(); }
+                if (nextKey == Keys.RightArrow) { if (menu.MenuItems.Count > 0) { menu.MoveRight(); _scrollChanged = menu.EnsureSelectionVisible(); } }
+                else if (nextKey == Keys.LeftArrow) { if (menu.MenuItems.Count > 0) { menu.MoveLeft(); _scrollChanged = menu.EnsureSelectionVisible(); } }
+                else if (nextKey == Keys.DownArrow) { if (menu.MenuItems.Count > 0) { menu.MoveDown(); _scrollChanged = menu.EnsureSelectionVisible(); } }
+                else if (nextKey == Keys.UpArrow) { if (menu.MenuItems.Count > 0) { menu.MoveUp(); _scrollChanged = menu.EnsureSelectionVisible(); } }
+                else if (nextKey == Keys.PageDown) { if (menu.MenuItems.Count > 0) { menu.MovePageDown(); _scrollChanged = menu.EnsureSelectionVisible(); } }
+                else if (nextKey == Keys.PageUp) { if (menu.MenuItems.Count > 0) { menu.MovePageUp(); _scrollChanged = menu.EnsureSelectionVisible(); } }
                 else if (nextKey == Keys.Tab)
                 {
-                    menu.MoveN(1);
-                    _scrollChanged = menu.EnsureSelectionVisible();
+                    if (menu.MenuItems.Count > 0)
+                    {
+                        menu.MoveN(1);
+                        _scrollChanged = menu.EnsureSelectionVisible();
+                    }
+                    else
+                    {
+                        Ding();
+                    }
                 }
                 else if (nextKey == Keys.ShiftTab)
                 {
-                    menu.MoveN(-1);
-                    _scrollChanged = menu.EnsureSelectionVisible();
+                    if (menu.MenuItems.Count > 0)
+                    {
+                        menu.MoveN(-1);
+                        _scrollChanged = menu.EnsureSelectionVisible();
+                    }
+                    else
+                    {
+                        Ding();
+                    }
+                }
+                else if (nextKey == Keys.CtrlS)
+                {
+                    // Live filtering is already active; keep Ctrl+S harmless for Fish muscle memory.
                 }
                 else if (nextKey == Keys.CtrlG
                       || nextKey == Keys.Escape)
@@ -1616,23 +1669,32 @@ namespace Microsoft.PowerShell
                     _visualSelectionCommandCount = 0;
                     _mark = savedUserMark;
                 }
+                else if (filterQuery.Length > 0 &&
+                         (nextKey == Keys.CtrlW || nextKey == Keys.AltBackspace || nextKey == Keys.CtrlBackspace))
+                {
+                    int newLen = ComputeBackwardKillFilterLength(filterQuery, Options.WordDelimiters);
+                    PopFilterCharacters(filterQuery.Length - newLen);
+                }
+                else if (filterQuery.Length > 0 && nextKey == Keys.CtrlU)
+                {
+                    PopFilterCharacters(filterQuery.Length);
+                }
                 else if (nextKey == Keys.Backspace)
                 {
                     // TODO: Shift + Backspace does not fail here?
-                    if (menuStack.Count > 1)
+                    if (filterQuery.Length > 0)
+                    {
+                        PopFilterCharacters(1);
+                    }
+                    else if (menuStack.Count > 1)
                     {
                         previousSelection = -1;
                         bool popMenu = true;
-                        if (filterQuery.Length > 0)
-                        {
-                            filterQuery = filterQuery.Substring(0, filterQuery.Length - 1);
-                            userCompletionText = initialPrefix + filterQuery;
-                        }
-                        else if (userCompletionText.Length > 0)
+                        if (userCompletionText.Length > 0)
                         {
                             userCompletionText = userCompletionText.Substring(0, userCompletionText.Length - 1);
                             Menu peekMenu = menuStack.Peek();
-                            popMenu = FindUserCompletionTextPosition(peekMenu.CurrentMenuItem, userCompletionText) >= 0;
+                            popMenu = peekMenu.MenuItems.Count > 0 && FindUserCompletionTextPosition(peekMenu.CurrentMenuItem, userCompletionText) >= 0;
                         }
 
                         if (popMenu)
@@ -1667,10 +1729,10 @@ namespace Microsoft.PowerShell
                 {
                     bool prependNextKey = false;
                     int cursorAdjustment = 0;
-                    int truncateToLength = -1;
 
-                    var currentMenuItem = menu.CurrentMenuItem;
-                    if (IsDoneWithCompletions(currentMenuItem, nextKey))
+                    bool hasMatches = menu.MenuItems.Count > 0;
+                    var currentMenuItem = hasMatches ? menu.CurrentMenuItem : null;
+                    if (hasMatches && IsDoneWithCompletions(currentMenuItem, nextKey))
                     {
                         processingKeys = false;
                         if (nextKey != Keys.Enter)
@@ -1690,13 +1752,28 @@ namespace Microsoft.PowerShell
                             prependNextKey = userCompletionText[userCompletionText.Length - 1] != nextKey.KeyChar;
                         }
                     }
+                    else if (!hasMatches && (nextKey == Keys.Enter || nextKey == Keys.Space))
+                    {
+                        // Nothing matches the current filter — stay in the menu so the user can edit
+                        // the filter (Backspace/Ctrl+W/Ctrl+U) or cancel (Esc) instead of accepting stale text.
+                        Ding();
+                    }
                     else if (nextKey.KeyChar > 0 && !char.IsControl(nextKey.KeyChar))
                     {
                         string nextFilterQuery = filterQuery + nextKey.KeyChar;
                         // filter out matches in-place across prefix, substring, and description tiers
                         var newMatches = FilterCompletions(completions, initialPrefix, nextFilterQuery);
-                        if (newMatches.Count > 0)
+                        if (newMatches.Count == 0 && hasMatches && IsMenuExitDelimiter(nextKey.KeyChar))
                         {
+                            // Explicit shell delimiter (e.g. '=' on a flag, ';', '|') accepts the
+                            // highlighted completion and forwards the delimiter to the command line.
+                            processingKeys = false;
+                            prependNextKey = true;
+                        }
+                        else
+                        {
+                            // Stay in the menu whether matches > 0 or == 0 so extra typing past 1 match
+                            // never silently accepts and glues stray characters onto the command line.
                             filterQuery = nextFilterQuery;
                             userCompletionText = initialPrefix + filterQuery;
 
@@ -1707,55 +1784,31 @@ namespace Microsoft.PowerShell
                             newMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
 
                             newMenu.DrawMenu(menu, menuSelect: true);
-                            previousSelection = -1;
+                            previousSelection = newMatches.Count > 0 ? -1 : 0;
 
-                            // Remember the current menu for when we see Backspace.
+                            // Remember the current menu for Backspace / Ctrl+W / Ctrl+U.
                             menu.ToolTipLines = 0;
                             if (menuStack.Count == 0)
                             {
-                                // The user hit backspace before there were any items on the stack
-                                // and we removed the sentinel - so put it back now.
                                 menuStack.Push(null);
                             }
 
                             menuStack.Push(menu);
                             menu = newMenu;
                         }
-                        else
-                        {
-                            processingKeys = false;
-                            prependNextKey = true;
-
-                            // Smart 0-match exit:
-                            // - Delimiters/operators (e.g. '=', ';', '|') or substring/description matches keep the full selected item.
-                            // - Typing a non-matching word char on a prefix match truncates back to initialPrefix + filterQuery
-                            //   (e.g. typing 'x' after 'modules/applications/pr' -> 'modules/applications/prx').
-                            if (!IsMenuExitDelimiter(nextKey.KeyChar))
-                            {
-                                if (userInitialCompletionLength == 0 && filterQuery.Length == 0)
-                                {
-                                    undo = true;
-                                }
-                                else
-                                {
-                                    truncateToLength = ComputePrefixTruncationLength(currentMenuItem, userCompletionText);
-                                }
-                            }
-                        }
                     }
-                    else // exit with any other Key chord (e.g. Ctrl+W, Alt+Backspace, Ctrl+U)
+                    else // exit with any other Key chord (e.g. Ctrl+W when unfiltered, Ctrl+C)
                     {
                         processingKeys = false;
                         prependNextKey = true;
+                        if (!hasMatches)
+                        {
+                            undo = true;
+                        }
                     }
 
                     if (!processingKeys) // time to exit loop
                     {
-                        if (truncateToLength >= 0 && !undo)
-                        {
-                            CompletionResult r = new CompletionResult(currentMenuItem.CompletionText.Substring(0, truncateToLength));
-                            DoReplacementForCompletion(r, completions);
-                        }
                         _visualSelectionCommandCount = 0;
                         _mark = savedUserMark;
                         if (!undo)
