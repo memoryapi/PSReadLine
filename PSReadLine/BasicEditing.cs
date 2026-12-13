@@ -389,6 +389,12 @@ namespace Microsoft.PowerShell
             _prediction.ActiveView.Clear(cursorAtEol: true);
 
             _console.Write("\n");
+            if (Options.EmitOsc133Marks)
+            {
+                // OSC 133;C marks the end of command input and the start of command output
+                // (used by foot, Windows Terminal, kitty, WezTerm, etc. for prompt jumping and output selection).
+                _console.Write("\x1b]133;C\x1b\\");
+            }
             _inputAccepted = true;
             _commandValidator?.OnAcceptLine();
             return true;

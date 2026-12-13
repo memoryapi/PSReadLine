@@ -35,7 +35,10 @@ namespace Test
             private bool _currentUnderline;
             private readonly Action _onKeyDequeued;
 
+            private readonly StringBuilder _rawOutput = new StringBuilder();
+
             public int ScrollCount { get; private set; }
+            public string RawOutput => _rawOutput.ToString();
             public new int CursorLeft { get; set; }
             public new int CursorTop { get; set; }
             public new int CursorSize { get; set; } = 25;
@@ -127,9 +130,26 @@ namespace Test
             public new void Write(string s)
             {
                 if (string.IsNullOrEmpty(s)) return;
+                _rawOutput.Append(s);
                 for (int i = 0; i < s.Length; i++)
                 {
                     char ch = s[i];
+                    if (ch == '\x1b' && i + 1 < s.Length && s[i + 1] == ']')
+                    {
+                        // Skip OSC sequence terminated by ST (\x1b\\) or BEL (\a)
+                        i += 2;
+                        while (i < s.Length)
+                        {
+                            if (s[i] == '\a') break;
+                            if (s[i] == '\x1b' && i + 1 < s.Length && s[i + 1] == '\\')
+                            {
+                                i++;
+                                break;
+                            }
+                            i++;
+                        }
+                        continue;
+                    }
                     if (ch == '\x1b' && i + 1 < s.Length && s[i + 1] == '[')
                     {
                         int seqStart = i + 2;
@@ -610,6 +630,55 @@ namespace Test
                 consoleField.SetValue(singleton, origConsole);
                 mockField.SetValue(singleton, origMock);
                 redrawField.SetValue(singleton, origRedraw);
+            }
+        }
+
+        [Fact]
+        public void EmitOsc133Marks_EmitsCommandOutputMarkOnAcceptLineOnlyWhenEnabled()
+        {
+            using var ps = PowerShell.Create();
+            var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<EngineIntrinsics>()[0];
+
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var singleton = singletonField.GetValue(null);
+
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+            var origOsc133 = PSConsoleReadLine.GetOptions().EmitOsc133Marks;
+
+            try
+            {
+                mockField.SetValue(singleton, new FakeCompleter((i, c) => null));
+
+                // 1. Disabled -> must NOT emit OSC 133;C
+                var screenOff = new VirtualScreenConsole(40, 5);
+                screenOff.Write("PS> ");
+                screenOff.EnqueueKey(new ConsoleKeyInfo('a', ConsoleKey.A, false, false, false));
+                screenOff.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                consoleField.SetValue(singleton, screenOff);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, EmitOsc133Marks = false });
+
+                Assert.Equal("a", PSConsoleReadLine.ReadLine(ps.Runspace, engineIntrinsics, lastRunStatus: true));
+                Assert.DoesNotContain("\x1b]133;C\x1b\\", screenOff.RawOutput);
+
+                // 2. Enabled -> must emit OSC 133;C right after the trailing newline
+                var screenOn = new VirtualScreenConsole(40, 5);
+                screenOn.Write("PS> ");
+                screenOn.EnqueueKey(new ConsoleKeyInfo('b', ConsoleKey.B, false, false, false));
+                screenOn.EnqueueKey(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                consoleField.SetValue(singleton, screenOn);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, EmitOsc133Marks = true });
+
+                Assert.Equal("b", PSConsoleReadLine.ReadLine(ps.Runspace, engineIntrinsics, lastRunStatus: true));
+                Assert.Contains("\n\x1b]133;C\x1b\\", screenOn.RawOutput);
+            }
+            finally
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EmitOsc133Marks = origOsc133 });
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
             }
         }
 

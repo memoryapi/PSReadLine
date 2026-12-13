@@ -126,6 +126,7 @@ namespace Microsoft.PowerShell
         public const bool DefaultHistorySearchCursorMovesToEnd = false;
         public const bool DefaultHistorySearchFuzzy = false;
         public const bool DefaultUnderlineValidPaths = true;
+        public const bool DefaultEmitOsc133Marks = false;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -210,6 +211,7 @@ namespace Microsoft.PowerShell
             HistorySearchCursorMovesToEnd = DefaultHistorySearchCursorMovesToEnd;
             HistorySearchFuzzy = DefaultHistorySearchFuzzy;
             UnderlineValidPaths = DefaultUnderlineValidPaths;
+            EmitOsc133Marks = DefaultEmitOsc133Marks;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
             DingTone = DefaultDingTone;
@@ -350,6 +352,7 @@ namespace Microsoft.PowerShell
         public bool HistorySearchCursorMovesToEnd { get; set; }
         public bool HistorySearchFuzzy { get; set; }
         public bool UnderlineValidPaths { get; set; }
+        public bool EmitOsc133Marks { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -730,6 +733,14 @@ namespace Microsoft.PowerShell
             set => _underlineValidPaths = value;
         }
         internal SwitchParameter? _underlineValidPaths;
+
+        [Parameter]
+        public SwitchParameter EmitOsc133Marks
+        {
+            get => _emitOsc133Marks.GetValueOrDefault();
+            set => _emitOsc133Marks = value;
+        }
+        internal SwitchParameter? _emitOsc133Marks;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]

@@ -42,6 +42,10 @@ namespace Microsoft.PowerShell
             {
                 Options.UnderlineValidPaths = options.UnderlineValidPaths;
             }
+            if (options._emitOsc133Marks.HasValue)
+            {
+                Options.EmitOsc133Marks = options.EmitOsc133Marks;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;
