@@ -164,6 +164,50 @@ namespace Microsoft.PowerShell
         }
 
         /// <summary>
+        /// If a backward deletion of [start, end) stops immediately before a string token's closing quote
+        /// while also deleting its matching opening quote (e.g. cursor inside quoted directory completion
+        /// `nvim '.\--double-dash\|'`), extend the deletion by 1 character to remove the dangling closing quote.
+        /// </summary>
+        private int ExpandBackwardDeletePastClosingQuote(int start, int end)
+        {
+            if (end <= start || end >= _buffer.Length)
+            {
+                return end;
+            }
+
+            char nextChar = _buffer[end];
+            if (!IsSingleQuote(nextChar) && !IsDoubleQuote(nextChar))
+            {
+                return end;
+            }
+
+            MaybeParseInput();
+            if (_tokens == null)
+            {
+                return end;
+            }
+
+            for (int t = 0; t < _tokens.Length; t++)
+            {
+                var tok = _tokens[t];
+                if (tok.Extent.StartOffset > end)
+                {
+                    break;
+                }
+
+                if ((tok.Kind == TokenKind.StringLiteral || tok.Kind == TokenKind.StringExpandable) &&
+                    tok.Extent.StartOffset >= start &&
+                    tok.Extent.EndOffset == end + 1 &&
+                    tok.Extent.EndOffset - tok.Extent.StartOffset >= 2)
+                {
+                    return end + 1;
+                }
+            }
+
+            return end;
+        }
+
+        /// <summary>
         /// Clear the input from the start of the current word to the cursor.  If the cursor
         /// is between words, the input is cleared from the start of the previous word to the
         /// cursor.  The cleared text is placed in the kill ring.
@@ -171,7 +215,8 @@ namespace Microsoft.PowerShell
         public static void BackwardKillWord(ConsoleKeyInfo? key = null, object arg = null)
         {
             int i = _singleton.FindBackwardWordPoint(_singleton.Options.WordDelimiters);
-            _singleton.Kill(i, _singleton._current - i, true);
+            int end = _singleton.ExpandBackwardDeletePastClosingQuote(i, _singleton._current);
+            _singleton.Kill(i, end - i, true);
         }
 
         /// <summary>
@@ -182,7 +227,8 @@ namespace Microsoft.PowerShell
         public static void UnixWordRubout(ConsoleKeyInfo? key = null, object arg = null)
         {
             int i = _singleton.FindBackwardWordPoint("");
-            _singleton.Kill(i, _singleton._current - i, true);
+            int end = _singleton.ExpandBackwardDeletePastClosingQuote(i, _singleton._current);
+            _singleton.Kill(i, end - i, true);
         }
 
         /// <summary>
@@ -194,7 +240,8 @@ namespace Microsoft.PowerShell
         {
             var token = _singleton.FindToken(_singleton._current, FindTokenMode.Previous);
             var start = token?.Extent.StartOffset ?? 0;
-            _singleton.Kill(start, _singleton._current - start, true);
+            int end = _singleton.ExpandBackwardDeletePastClosingQuote(start, _singleton._current);
+            _singleton.Kill(start, end - start, true);
         }
 
         /// <summary>

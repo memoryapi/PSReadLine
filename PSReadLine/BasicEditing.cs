@@ -191,8 +191,10 @@ namespace Microsoft.PowerShell
                 qty = Math.Min(qty, _singleton._current);
 
                 int startDeleteIndex = _singleton._current - qty;
+                int endDeleteIndex = _singleton.ExpandBackwardDeletePastClosingQuote(startDeleteIndex, _singleton._current);
+                int deleteLen = endDeleteIndex - startDeleteIndex;
 
-                _singleton.RemoveTextToViRegister(startDeleteIndex, qty, BackwardDeleteChar, arg, !InViEditMode());
+                _singleton.RemoveTextToViRegister(startDeleteIndex, deleteLen, BackwardDeleteChar, arg, !InViEditMode());
                 _singleton._current = startDeleteIndex;
                 _singleton.Render();
             }

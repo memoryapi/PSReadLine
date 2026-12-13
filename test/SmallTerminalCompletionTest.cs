@@ -853,6 +853,126 @@ namespace Test
             Assert.Contains("\x1b[1;4;39mhid\x1b[22;24;90m", screen.RawOutput);
         }
 
+        [Fact]
+        public void QuotePairAwareDeletion_RemovesDanglingClosingQuote_WithoutEatingAdjacentStrings()
+        {
+            var dirMatches = new Collection<CompletionResult>
+            {
+                new CompletionResult(@"'.\--double-dash'", @"'.\--double-dash'", CompletionResultType.ProviderContainer, @"C:\test\--double-dash"),
+                new CompletionResult(@"'project [2026]'", @"'project [2026]'", CompletionResultType.ProviderContainer, @"C:\test\project [2026]"),
+            };
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var ctrlW = new ConsoleKeyInfo('\x17', ConsoleKey.W, false, false, true);
+            var bs = new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false);
+            var left = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, ConsoleKey.A, false, false, false);
+
+            // 1. MenuComplete on quoted directory puts cursor before closing quote: `nvim '.\--double-dash\|'`
+            //    Pressing Ctrl+W (UnixWordRubout in default Emacs) must remove the dangling closing quote too.
+            var res1 = RunMenuScenario(
+                width: 80,
+                height: 6,
+                prompt: "PS> ",
+                matches: dirMatches,
+                out _,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                tab,
+                ctrlW,
+                enter);
+            Assert.Equal("nvim ", res1);
+
+            // 2. Partial Ctrl+W (UnixWordRubout) inside `'project [2026]\'` deletes only `[2026]\`, preserving the closing quote;
+            //    a second Ctrl+W then deletes `'project ` AND its dangling closing quote.
+            var res2Partial = RunMenuScenario(
+                width: 80,
+                height: 6,
+                prompt: "PS> ",
+                matches: dirMatches,
+                out _,
+                Key('c'), Key('d'), Key(' '),
+                tab, tab, // selects 'project [2026]\' with cursor before closing quote
+                ctrlW,    // deletes `[2026]\` (opening quote not touched -> closing quote must remain)
+                enter);
+            Assert.Equal("cd 'project '", res2Partial);
+
+            var res2Full = RunMenuScenario(
+                width: 80,
+                height: 6,
+                prompt: "PS> ",
+                matches: dirMatches,
+                out _,
+                Key('c'), Key('d'), Key(' '),
+                tab, tab,
+                ctrlW, ctrlW, // 1st Ctrl+W kills `[2026]\`, 2nd Ctrl+W kills `'project ` AND its dangling closing `'`
+                enter);
+            Assert.Equal("cd ", res2Full);
+
+            // 2b. Verify ShellBackwardKillWord and BackwardKillWord directly via keys (Ctrl+W bound to ShellBackwardKillWord, Ctrl+B to BackwardKillWord).
+            {
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var singleton = singletonField.GetValue(null);
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+                var ctrlB = new ConsoleKeyInfo('\x02', ConsoleKey.B, false, false, true);
+
+                try
+                {
+                    var s = new VirtualScreenConsole(80, 6);
+                    s.Write("PS> ");
+                    foreach (var k in new[] { Key('c'), Key('d'), Key(' '), tab, tab, ctrlW, enter }) s.EnqueueKey(k);
+                    consoleField.SetValue(singleton, s);
+                    mockField.SetValue(singleton, new FakeCompleter((input, cursor) => new CommandCompletion(dirMatches, -1, 3, input.Length - 3)));
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs });
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Tab" }, PSConsoleReadLine.MenuComplete, "", "");
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+w" }, PSConsoleReadLine.ShellBackwardKillWord, "", "");
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+b" }, PSConsoleReadLine.BackwardKillWord, "", "");
+
+                    // Single ShellBackwardKillWord deletes the entire `'project [2026]\'` including the dangling closing quote
+                    Assert.Equal("cd ", PSConsoleReadLine.ReadLine(null, null, null));
+
+                    // Single BackwardKillWord deletes only `2026]\`, preserving the closing quote
+                    var s2 = new VirtualScreenConsole(80, 6);
+                    s2.Write("PS> ");
+                    foreach (var k in new[] { Key('c'), Key('d'), Key(' '), tab, tab, ctrlB, enter }) s2.EnqueueKey(k);
+                    consoleField.SetValue(singleton, s2);
+                    Assert.Equal("cd 'project ['", PSConsoleReadLine.ReadLine(null, null, null));
+                }
+                finally
+                {
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+
+            // 3. Backspace on empty quote pair `cd '|'` removes both quotes; adjacent `echo 'a'|'b'` does NOT eat `'b'`'s opening quote.
+            var res3 = RunMenuScenario(
+                width: 80,
+                height: 6,
+                prompt: "PS> ",
+                matches: new Collection<CompletionResult>(),
+                out _,
+                Key('c'), Key('d'), Key(' '), Key('\''), Key('\''), left, bs,
+                enter);
+            Assert.Equal("cd ", res3);
+
+            var res4 = RunMenuScenario(
+                width: 80,
+                height: 6,
+                prompt: "PS> ",
+                matches: new Collection<CompletionResult>(),
+                out _,
+                Key('e'), Key('c'), Key('h'), Key('o'), Key(' '),
+                Key('\''), Key('a'), Key('\''), Key('\''), Key('b'), Key('\''),
+                left, left, left, // cursor sits between `'a'` and `'b'` (right before `'b'`'s opening quote)
+                ctrlW,            // kills `'a'`, must NOT touch `'b'`
+                enter);
+            Assert.Equal("echo 'b'", res4);
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]
