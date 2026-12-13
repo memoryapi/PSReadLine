@@ -1,15 +1,66 @@
-[![appveyor-build-status][]][appveyor-build-site]
-
-[appveyor-build-status]: https://ci.appveyor.com/api/projects/status/9mygtkr9fkov47xv/branch/master?svg=true
-[appveyor-build-site]: https://ci.appveyor.com/project/PowerShell/PSReadLine?branch=master
-
-<!--
-[![azure-build-status][]][azure-build-site]
-[azure-build-status]: https://lzybkr.visualstudio.com/AzurePipelines/_apis/build/status/PSReadLine%20Azure%20Pipeline
-[azure-build-site]: https://lzybkr.visualstudio.com/AzurePipelines/_build/latest?definitionId=6
--->
-
 # PSReadLine
+
+> This is a fork of [PowerShell/PSReadLine](https://github.com/PowerShell/PSReadLine) that adds interactive editing features inspired by [Fish](https://fishshell.com/) and fixes several terminal ergonomics issues on Windows and Linux.
+
+## Why This Fork Exists
+
+Upstream `PSReadLine` provides a great foundation for PowerShell line editing, and several of the features added here have long-standing open feature requests upstream that haven't been implemented yet (such as live valid/invalid command highlighting). This fork explores and implements those interactive features natively in `PSReadLine`.
+
+Most of the code added in this fork was written with AI assistance (primarily **Gemini 4 Neon**, with smaller parts by **Claude Opus 4.6**).
+
+## Added Features
+
+* **Invalid command highlighting (`InvalidCommand` color):** Highlights commands that do not exist on `PATH` or in the current PowerShell session as you type, using an async `PATH` index and cached command validation.
+* **Valid path underlining (`-UnderlineValidPaths`):** Underlines existing file and directory path arguments while typing.
+* **Paged & filterable completion menu:** Paged description layout with small-terminal overflow handling, plus live in-menu filtering across item names and descriptions with matched-substring highlighting.
+* **Fuzzy history search (`-HistorySearchFuzzy`):** Substring/fuzzy matching for `HistorySearchBackward` and `HistorySearchForward`.
+* **Quote-pair aware deletion:** `Ctrl+W`, `Alt+Backspace`, and `Backspace` clean up matching dangling closing quotes when deleting across an opening quote.
+* **Bracketed Paste Mode & multi-line paste protection (`-EnableBracketedPaste`):** Enables DECSET 2004 bracketed paste and guards unbracketed multi-line paste bursts so pasted multi-line blocks are inserted as a single undoable edit without prematurely executing lines or triggering completion.
+* **Block auto-indent & auto-outdent (`-AutoIndent`):** Indents continuation lines inside open `{`, `@{`, `(`, `@(`, and `$(` blocks (ignoring strings and comments), outdents on `}` / `)`, and supports 4-space soft-tab `Backspace`.
+* **Wayland clipboard support:** Uses `wl-paste` / `wl-copy` when `WAYLAND_DISPLAY` is set on Linux, falling back to `xclip` and `xsel`.
+* **OSC 133;C prompt mark (`-EmitOsc133Marks`):** Emits `\x1b]133;C\x1b\\` on `AcceptLine` for terminal shell integration.
+* **Live Unix terminal resize handling:** Redraws the prompt immediately on `SIGWINCH` on Linux/macOS without waiting for a keypress.
+
+## Additional Options
+
+```powershell
+Set-PSReadLineOption `
+    -HistorySearchFuzzy `
+    -UnderlineValidPaths `
+    -EnableBracketedPaste `
+    -AutoIndent `
+    -EmitOsc133Marks `
+    -Colors @{ InvalidCommand = '#f38ba8' }
+```
+
+| Option | Default | Description |
+| :--- | :--- | :--- |
+| `-Colors @{ InvalidCommand = ... }` | `Red` | Color for commands not found on `PATH` or in the session |
+| `-HistorySearchFuzzy` | `$false` | Enable fuzzy/substring matching in history search |
+| `-UnderlineValidPaths` | `$true` | Underline existing file and directory paths while typing |
+| `-EnableBracketedPaste` | `$true` | Enable bracketed paste and multi-line paste burst protection |
+| `-AutoIndent` | `$true` | Auto-indent open blocks on newline and outdent on `}` / `)` |
+| `-EmitOsc133Marks` | `$false` | Emit OSC `133;C` on `AcceptLine` |
+
+## Building & Installing From Source
+
+Installing `PSReadLine` from PowerShell Gallery installs upstream `PSReadLine`, not this fork. To build and install locally (requires the .NET 8 SDK and `InvokeBuild`):
+
+```powershell
+.\build.ps1 -Configuration Release
+
+# Windows
+Copy-Item -Recurse -Force .\bin\Release\PSReadLine\* "$HOME\Documents\PowerShell\Modules\PSReadLine\"
+
+# Linux / macOS
+Copy-Item -Recurse -Force ./bin/Release/PSReadLine/* "$HOME/.local/share/powershell/Modules/PSReadLine/"
+```
+
+Licensed under the [2-Clause BSD License](License.txt).
+
+---
+
+# Upstream PSReadLine Documentation
 
 This module replaces the command line editing experience of PowerShell for versions 3 and up.
 It provides:
