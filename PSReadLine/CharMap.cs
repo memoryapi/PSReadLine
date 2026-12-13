@@ -616,6 +616,35 @@ namespace Microsoft.PowerShell
                     return true;
                 }
                 ch = GetSeqChar(chIndex);
+
+                // Pass xterm modifyOtherKeys sequences (^[[27;<mod>;<codepoint>~) through intact
+                // so ExtendedKeyInput.cs can decode Shift+Enter, Ctrl+Enter, etc.
+                if (n == 27 && ch == ';')
+                {
+                    ++chIndex;
+                    int digits = 0;
+                    while (true)
+                    {
+                        if (_addKeyIndex == chIndex)
+                        {
+                            return true;
+                        }
+                        char c = GetSeqChar(chIndex);
+                        if (c >= '0' && c <= '9' && digits < 6)
+                        {
+                            ++digits;
+                            ++chIndex;
+                            continue;
+                        }
+                        if (c == '~' && digits > 0)
+                        {
+                            _readKeyIndexFrom = 0;
+                            _readKeyIndexTo = _addKeyIndex;
+                            return true;
+                        }
+                        return false;
+                    }
+                }
             }
 
             if (ch != '~')

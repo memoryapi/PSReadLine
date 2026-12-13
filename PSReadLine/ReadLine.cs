@@ -631,6 +631,7 @@ namespace Microsoft.PowerShell
                     {
                         continue;
                     }
+                    TryTranslateExtendedCsiKey(ref key);
                     ProcessOneKey(key, _dispatchTable, ignoreIfNoAction: false, arg: null);
                 }
                 catch (LineAcceptedException)

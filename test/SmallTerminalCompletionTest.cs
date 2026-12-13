@@ -1187,6 +1187,84 @@ namespace Test
             }
         }
 
+        [Fact]
+        public void ExtendedCsiKeys_ModifyOtherKeysAndCsiUTranslateShiftAndCtrlEnter()
+        {
+            // 1. Direct parser checks for xterm modifyOtherKeys and CSI u sequences.
+            Assert.True(PSConsoleReadLine.TryParseExtendedCsiSequence("27;2;13".AsSpan(), '~', out var shiftEnter));
+            Assert.Equal(Keys.ShiftEnter, shiftEnter);
+
+            Assert.True(PSConsoleReadLine.TryParseExtendedCsiSequence("27;5;13".AsSpan(), '~', out var ctrlEnter));
+            Assert.Equal(Keys.CtrlEnter, ctrlEnter);
+
+            Assert.True(PSConsoleReadLine.TryParseExtendedCsiSequence("27;6;13".AsSpan(), '~', out var ctrlShiftEnter));
+            Assert.Equal(Keys.CtrlShiftEnter, ctrlShiftEnter);
+
+            Assert.True(PSConsoleReadLine.TryParseExtendedCsiSequence("13;2".AsSpan(), 'u', out var csiUShiftEnter));
+            Assert.Equal(Keys.ShiftEnter, csiUShiftEnter);
+
+            Assert.True(PSConsoleReadLine.TryParseExtendedCsiSequence("127;5".AsSpan(), 'u', out var csiUCtrlBs));
+            Assert.Equal(Keys.CtrlBackspace, csiUCtrlBs);
+
+            Assert.False(PSConsoleReadLine.TryParseExtendedCsiSequence("200".AsSpan(), '~', out _));
+
+            // 2. End-to-end: typing `if ($true) {█}` and pressing Shift+Enter (`\x1b[27;2;13~` or Alt+[ + 27;2;13~)
+            //    must NOT trigger Escape->RevertLine or insert `[27;2;13~`, and must insert an indented newline.
+            var esc = new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false);
+            var altOpenBracket = new ConsoleKeyInfo('[', ConsoleKey.Oem4, false, true, false);
+            var left = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, 0, false, false, false);
+
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var singleton = singletonField.GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+
+            try
+            {
+                // 2a. Raw Escape + [27;2;13~ with Escape bound to RevertLine (exact user scenario on foot).
+                var s1 = new VirtualScreenConsole(80, 8);
+                s1.Write("PS> ");
+                var keys1 = new List<ConsoleKeyInfo>();
+                foreach (char c in "if ($true) {}") keys1.Add(Key(c));
+                keys1.Add(left); // cursor inside {}
+                keys1.Add(esc);
+                foreach (char c in "[27;2;13~") keys1.Add(Key(c));
+                keys1.Add(enter);
+                foreach (var k in keys1) s1.EnqueueKey(k);
+
+                consoleField.SetValue(singleton, s1);
+                mockField.SetValue(singleton, new FakeCompleter((input, cursor) => new CommandCompletion(new Collection<CompletionResult>(), -1, 0, 0)));
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, AutoIndent = true });
+                PSConsoleReadLine.SetKeyHandler(new[] { "Escape" }, PSConsoleReadLine.RevertLine, "", "");
+
+                Assert.Equal("if ($true) {\n    }", PSConsoleReadLine.ReadLine(null, null, null));
+
+                // 2b. Alt+[ + 13;2u (CSI u Shift+Enter via .NET StdInReader Alt+[ coalescing).
+                var s2 = new VirtualScreenConsole(80, 8);
+                s2.Write("PS> ");
+                var keys2 = new List<ConsoleKeyInfo>();
+                foreach (char c in "if ($true) {}") keys2.Add(Key(c));
+                keys2.Add(left);
+                keys2.Add(altOpenBracket);
+                foreach (char c in "13;2u") keys2.Add(Key(c));
+                keys2.Add(enter);
+                foreach (var k in keys2) s2.EnqueueKey(k);
+
+                consoleField.SetValue(singleton, s2);
+                Assert.Equal("if ($true) {\n    }", PSConsoleReadLine.ReadLine(null, null, null));
+            }
+            finally
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoIndent = false });
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
+            }
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]
