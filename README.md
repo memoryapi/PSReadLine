@@ -15,10 +15,12 @@ Most of the code added in this fork was written with AI assistance (primarily **
 * **Paged & filterable completion menu:** Paged description layout with small-terminal overflow handling, plus live in-menu filtering across item names and descriptions with matched-substring highlighting.
 * **Fuzzy history search (`-HistorySearchFuzzy`):** Substring/fuzzy matching for `HistorySearchBackward` and `HistorySearchForward`.
 * **Quote-pair aware deletion:** `Ctrl+W`, `Alt+Backspace`, and `Backspace` clean up matching dangling closing quotes when deleting across an opening quote.
+* **Path-component movement & kill functions:** Adds Fish-style `BackwardPathComponent`, `ForwardPathComponent`, `BackwardKillPathComponent`, and `KillPathComponent` functions that break on path and shell delimiters (`/`, `\`, `=`, `:`, `@`, etc.) while keeping `.`, `-`, `_`, and `~` together.
 * **Bracketed Paste Mode & multi-line paste protection (`-EnableBracketedPaste`):** Enables DECSET 2004 bracketed paste and guards unbracketed multi-line paste bursts so pasted multi-line blocks are inserted as a single undoable edit without prematurely executing lines or triggering completion.
 * **Block auto-indent & auto-outdent (`-AutoIndent`):** Indents continuation lines inside open `{`, `@{`, `(`, `@(`, and `$(` blocks (ignoring strings and comments), outdents on `}` / `)`, and supports 4-space soft-tab `Backspace`.
 * **Wayland clipboard support:** Uses `wl-paste` / `wl-copy` when `WAYLAND_DISPLAY` is set on Linux, falling back to `xclip` and `xsel`.
 * **OSC 133;C prompt mark (`-EmitOsc133Marks`):** Emits `\x1b]133;C\x1b\\` on `AcceptLine` for terminal shell integration.
+* **Extended Unix key decoding:** Decodes xterm `modifyOtherKeys` and CSI u sequences so chords like `Shift+Enter`, `Ctrl+Enter`, and `Ctrl+Backspace` work on Linux/macOS terminals.
 * **Live Unix terminal resize handling:** Redraws the prompt immediately on `SIGWINCH` on Linux/macOS without waiting for a keypress.
 
 ## Additional Options
@@ -41,6 +43,15 @@ Set-PSReadLineOption `
 | `-EnableBracketedPaste` | `$true` | Enable bracketed paste and multi-line paste burst protection |
 | `-AutoIndent` | `$true` | Auto-indent open blocks on newline and outdent on `}` / `)` |
 | `-EmitOsc133Marks` | `$false` | Emit OSC `133;C` on `AcceptLine` |
+
+### Additional Bindable Functions
+
+```powershell
+Set-PSReadLineKeyHandler -Chord Ctrl+w          -Function BackwardKillPathComponent
+Set-PSReadLineKeyHandler -Chord Ctrl+Delete     -Function KillPathComponent
+Set-PSReadLineKeyHandler -Chord Ctrl+LeftArrow  -Function BackwardPathComponent
+Set-PSReadLineKeyHandler -Chord Ctrl+RightArrow -Function ForwardPathComponent
+```
 
 ## Building & Installing From Source
 
