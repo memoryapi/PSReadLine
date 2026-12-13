@@ -172,7 +172,8 @@ namespace Test
                 signalRender: () => renderSignaled.Set(),
                 getPathEnv: () => string.Empty,
                 getPathExtEnv: () => ".EXE",
-                debounceMs: 20);
+                debounceMs: 20,
+                getModulePathEnv: () => string.Empty);
 
             // 1. Dynamic command tokens ("$tool" or $cmd) are never marked invalid.
             var astDyn = System.Management.Automation.Language.Parser.ParseInput("\"$tool\" arg", out var dynTokens, out _);
@@ -294,6 +295,130 @@ namespace Test
                     Directory.Delete(tempRoot, recursive: true);
                 }
             }
+        }
+
+        [Fact]
+        public void ScanPSModulePathManifests_IndexesDirectVersionedWildcardAndPsm1Modules()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "psrl-modpath-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                // 1. Direct module manifest (like ShellUtils)
+                string shellUtilsDir = Path.Combine(tempRoot, "ShellUtils");
+                Directory.CreateDirectory(shellUtilsDir);
+                File.WriteAllText(Path.Combine(shellUtilsDir, "ShellUtils.psd1"), @"@{
+                    RootModule = 'ShellUtils.psm1'
+                    FunctionsToExport = @('y', 'hst')
+                    AliasesToExport = @('trash')
+                    CmdletsToExport = @('Get-DemoThing')
+                }");
+
+                // 2. Versioned module manifest (like PSGallery / Windows modules)
+                string verDir = Path.Combine(tempRoot, "StorageDemo", "2.0.0");
+                Directory.CreateDirectory(verDir);
+                File.WriteAllText(Path.Combine(verDir, "StorageDemo.psd1"), @"@{
+                    FunctionsToExport = @('Get-FileIntegrity', 'Add-NetEventNetworkAdapter')
+                }");
+
+                // 3. Wildcard manifest backed by .psm1
+                string wildDir = Path.Combine(tempRoot, "WildMod");
+                Directory.CreateDirectory(wildDir);
+                File.WriteAllText(Path.Combine(wildDir, "WildMod.psd1"), @"@{
+                    RootModule = 'WildMod.psm1'
+                    FunctionsToExport = '*'
+                }");
+                File.WriteAllText(Path.Combine(wildDir, "WildMod.psm1"), "function Invoke-WildHelper { 'ok' }\n");
+
+                // 4. .psm1-only module without manifest
+                string psmOnlyDir = Path.Combine(tempRoot, "ScriptOnlyMod");
+                Directory.CreateDirectory(psmOnlyDir);
+                File.WriteAllText(Path.Combine(psmOnlyDir, "ScriptOnlyMod.psm1"), "function Show-ScriptOnly { 'ok' }\n");
+
+                var indexed = CommandValidator.ScanPSModulePathManifests(tempRoot);
+
+                Assert.Contains("y", indexed);
+                Assert.Contains("hst", indexed);
+                Assert.Contains("trash", indexed);
+                Assert.Contains("Get-DemoThing", indexed);
+                Assert.Contains(@"ShellUtils\hst", indexed);
+                Assert.Contains("Get-FileIntegrity", indexed);
+                Assert.Contains("Add-NetEventNetworkAdapter", indexed);
+                Assert.Contains(@"StorageDemo\Get-FileIntegrity", indexed);
+                Assert.Contains("Invoke-WildHelper", indexed);
+                Assert.Contains("Show-ScriptOnly", indexed);
+                Assert.DoesNotContain("*", indexed);
+
+                // End-to-end background indexing signals render and marks unloaded commands valid immediately.
+                using var ps = System.Management.Automation.PowerShell.Create();
+                var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<System.Management.Automation.EngineIntrinsics>()[0];
+
+                var renderSignaled = new ManualResetEventSlim(false);
+                var validator = new CommandValidator(
+                    signalRender: () => renderSignaled.Set(),
+                    getPathEnv: () => string.Empty,
+                    getPathExtEnv: () => ".EXE",
+                    debounceMs: 500,
+                    getModulePathEnv: () => tempRoot);
+
+                validator.EnsureModuleIndexUpToDate();
+                Assert.True(renderSignaled.Wait(TimeSpan.FromSeconds(5)));
+
+                var ast = System.Management.Automation.Language.Parser.ParseInput("Get-FileIntegrity", out var tokens, out _);
+                Assert.True(validator.IsCommandValid(tokens[0], engineIntrinsics, ast, null));
+                Assert.Equal(0, validator.PendingCommandCount);
+
+                var astAlias = System.Management.Automation.Language.Parser.ParseInput("trash file.txt", out var aliasTokens, out _);
+                Assert.True(validator.IsCommandValid(aliasTokens[0], engineIntrinsics, astAlias, null));
+                Assert.Equal(0, validator.PendingCommandCount);
+
+                var astBogus = System.Management.Automation.Language.Parser.ParseInput("Definitely-NotARealCommand", out var bogusTokens, out _);
+                Assert.False(validator.IsCommandValid(bogusTokens[0], engineIntrinsics, astBogus, null));
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void IsCommandValid_RepeatedCallsForPendingCommand_DoNotResetDebounceTimer()
+        {
+            using var ps = System.Management.Automation.PowerShell.Create();
+            var engineIntrinsics = ps.AddScript("$ExecutionContext").Invoke<System.Management.Automation.EngineIntrinsics>()[0];
+
+            var renderSignaled = new ManualResetEventSlim(false);
+            var validator = new CommandValidator(
+                signalRender: () => renderSignaled.Set(),
+                getPathEnv: () => string.Empty,
+                getPathExtEnv: () => ".EXE",
+                debounceMs: 40,
+                getModulePathEnv: () => string.Empty);
+
+            // Wait for empty PATH/ModulePath background scans to settle so renderSignaled only tracks debounce.
+            validator.OnNewPrompt();
+            Thread.Sleep(50);
+            renderSignaled.Reset();
+
+            var ast = System.Management.Automation.Language.Parser.ParseInput("gs arg1 arg2", out var tokens, out _);
+
+            // First call queues "gs" and arms the 40ms debounce timer.
+            Assert.False(validator.IsCommandValid(tokens[0], engineIntrinsics, ast, null));
+
+            // Repeated re-renders every 15ms while typing arguments must NOT keep pushing the timer back.
+            for (int i = 0; i < 6; i++)
+            {
+                Thread.Sleep(15);
+                validator.IsCommandValid(tokens[0], engineIntrinsics, ast, null);
+                if (renderSignaled.IsSet)
+                {
+                    break;
+                }
+            }
+
+            Assert.True(renderSignaled.Wait(TimeSpan.FromMilliseconds(200)));
         }
     }
 }

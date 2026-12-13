@@ -43,6 +43,7 @@ namespace Microsoft.PowerShell
             new Dictionary<string, CacheEntry>(StringComparer.OrdinalIgnoreCase);
 
         private static readonly char[] s_invalidOrWildcardPathChars = { '*', '?', '<', '>', '"', '|', '\0', '\r', '\n' };
+        private static readonly char[] s_wildcardChars = { '*', '?' };
 
         private readonly HashSet<string> _pendingCommands =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -53,11 +54,20 @@ namespace Microsoft.PowerShell
         private bool _pathScanInProgress;
         private int _pathIndexUpdated;
 
+        private readonly object _moduleSync = new object();
+        private volatile HashSet<string> _moduleCommands;
+        private volatile string _indexedModulePathKey;
+        private bool _moduleScanInProgress;
+        private int _moduleIndexUpdated;
+
+        private const long MaxPsm1AstScanBytes = 256 * 1024;
+
         private readonly Timer _debounceTimer;
         private readonly Action _signalRender;
         private readonly Func<long> _clockTicks;
         private readonly Func<string> _getPathEnv;
         private readonly Func<string> _getPathExtEnv;
+        private readonly Func<string> _getModulePathEnv;
         private readonly int _debounceMs;
 
         internal CommandValidator(
@@ -65,12 +75,14 @@ namespace Microsoft.PowerShell
             Func<long> clockTicks = null,
             Func<string> getPathEnv = null,
             Func<string> getPathExtEnv = null,
-            int debounceMs = DefaultDebounceMilliseconds)
+            int debounceMs = DefaultDebounceMilliseconds,
+            Func<string> getModulePathEnv = null)
         {
             _signalRender = signalRender;
             _clockTicks = clockTicks ?? (() => DateTime.UtcNow.Ticks);
             _getPathEnv = getPathEnv ?? (() => Environment.GetEnvironmentVariable("PATH"));
             _getPathExtEnv = getPathExtEnv ?? (() => Environment.GetEnvironmentVariable("PATHEXT"));
+            _getModulePathEnv = getModulePathEnv ?? (() => Environment.GetEnvironmentVariable("PSModulePath"));
             _debounceMs = debounceMs;
             _debounceTimer = new Timer(_ => _signalRender?.Invoke(), null, Timeout.Infinite, Timeout.Infinite);
         }
@@ -84,6 +96,7 @@ namespace Microsoft.PowerShell
         {
             ResetTransientState();
             EnsurePathIndexUpToDate();
+            EnsureModuleIndexUpToDate();
         }
 
         internal void OnAcceptLine()
@@ -238,6 +251,265 @@ namespace Microsoft.PowerShell
             }
 
             return commands;
+        }
+
+        internal void EnsureModuleIndexUpToDate()
+        {
+            string currentModulePath = _getModulePathEnv() ?? string.Empty;
+            if (string.Equals(_indexedModulePathKey, currentModulePath, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            lock (_moduleSync)
+            {
+                if (string.Equals(_indexedModulePathKey, currentModulePath, StringComparison.Ordinal) || _moduleScanInProgress)
+                {
+                    return;
+                }
+
+                _moduleScanInProgress = true;
+            }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var scanned = ScanPSModulePathManifests(currentModulePath);
+                    _moduleCommands = scanned;
+                    _indexedModulePathKey = currentModulePath;
+                    Interlocked.Exchange(ref _moduleIndexUpdated, 1);
+                    _signalRender?.Invoke();
+                }
+                catch
+                {
+                    // Never allow background module manifest indexing errors to crash the process.
+                }
+                finally
+                {
+                    lock (_moduleSync)
+                    {
+                        _moduleScanInProgress = false;
+                    }
+                }
+            });
+        }
+
+        /// <summary>
+        /// Scans PowerShell module manifests (<c>.psd1</c>) and <c>.psm1</c> script modules on
+        /// <c>PSModulePath</c> using the thread-safe PowerShell AST parser (no runspace access or
+        /// module loading) so auto-loadable module functions, cmdlets, and aliases highlight valid
+        /// immediately before first invocation.
+        /// </summary>
+        internal static HashSet<string> ScanPSModulePathManifests(string psModulePathEnv)
+        {
+            var commands = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrWhiteSpace(psModulePathEnv))
+            {
+                return commands;
+            }
+
+            bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            var seenRoots = new HashSet<string>(
+                isWindows ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            foreach (var rawRoot in psModulePathEnv.Split(Path.PathSeparator))
+            {
+                var root = rawRoot.Trim().Trim('"');
+                if (string.IsNullOrEmpty(root) || !seenRoots.Add(root))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (!Directory.Exists(root))
+                    {
+                        continue;
+                    }
+
+                    foreach (var modDir in Directory.EnumerateDirectories(root))
+                    {
+                        string modName = Path.GetFileName(modDir);
+                        if (string.IsNullOrEmpty(modName))
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            string directPsd = Path.Combine(modDir, modName + ".psd1");
+                            if (File.Exists(directPsd))
+                            {
+                                IndexModuleManifest(directPsd, modDir, modName, commands);
+                                continue;
+                            }
+
+                            bool foundVersionedManifest = false;
+                            foreach (var subDir in Directory.EnumerateDirectories(modDir))
+                            {
+                                string versionedPsd = Path.Combine(subDir, modName + ".psd1");
+                                if (File.Exists(versionedPsd))
+                                {
+                                    foundVersionedManifest = true;
+                                    IndexModuleManifest(versionedPsd, subDir, modName, commands);
+                                }
+                            }
+
+                            if (!foundVersionedManifest)
+                            {
+                                string directPsm1 = Path.Combine(modDir, modName + ".psm1");
+                                if (File.Exists(directPsm1))
+                                {
+                                    IndexPsm1Functions(directPsm1, modName, commands);
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            // Skip unreadable/malformed module directories.
+                        }
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable PSModulePath roots.
+                }
+            }
+
+            return commands;
+        }
+
+        private static void IndexModuleManifest(string psdPath, string moduleBaseDir, string moduleName, HashSet<string> commands)
+        {
+            try
+            {
+                var ast = Parser.ParseFile(psdPath, out _, out _);
+                if (ast == null)
+                {
+                    return;
+                }
+
+                var hashtable = ast.Find(static n => n is HashtableAst, searchNestedScriptBlocks: false) as HashtableAst;
+                if (hashtable == null)
+                {
+                    return;
+                }
+
+                bool hasWildcardFunctionExport = false;
+                string rootModuleRelative = null;
+
+                foreach (var kv in hashtable.KeyValuePairs)
+                {
+                    string key = kv.Item1 is StringConstantExpressionAst keyStr
+                        ? keyStr.Value
+                        : kv.Item1.Extent.Text.Trim('\'', '"');
+
+                    if (string.Equals(key, "RootModule", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(key, "ModuleToProcess", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (kv.Item2 is PipelineAst pipe &&
+                            pipe.GetPureExpression() is StringConstantExpressionAst rmStr &&
+                            !string.IsNullOrWhiteSpace(rmStr.Value))
+                        {
+                            rootModuleRelative = rmStr.Value;
+                        }
+                        continue;
+                    }
+
+                    bool isFunctionExport = string.Equals(key, "FunctionsToExport", StringComparison.OrdinalIgnoreCase);
+                    bool isCmdletExport = !isFunctionExport && string.Equals(key, "CmdletsToExport", StringComparison.OrdinalIgnoreCase);
+                    bool isAliasExport = !isFunctionExport && !isCmdletExport && string.Equals(key, "AliasesToExport", StringComparison.OrdinalIgnoreCase);
+
+                    if (!isFunctionExport && !isCmdletExport && !isAliasExport)
+                    {
+                        continue;
+                    }
+
+                    foreach (var node in kv.Item2.FindAll(static n => n is StringConstantExpressionAst, searchNestedScriptBlocks: true))
+                    {
+                        string val = ((StringConstantExpressionAst)node).Value;
+                        if (string.IsNullOrWhiteSpace(val))
+                        {
+                            continue;
+                        }
+
+                        if (val.IndexOfAny(s_wildcardChars) >= 0)
+                        {
+                            if (isFunctionExport)
+                            {
+                                hasWildcardFunctionExport = true;
+                            }
+                            continue;
+                        }
+
+                        AddModuleCommand(commands, moduleName, val);
+                    }
+                }
+
+                if (hasWildcardFunctionExport)
+                {
+                    string psm1Path = null;
+                    if (!string.IsNullOrEmpty(rootModuleRelative) &&
+                        rootModuleRelative.EndsWith(".psm1", StringComparison.OrdinalIgnoreCase))
+                    {
+                        psm1Path = Path.Combine(moduleBaseDir, rootModuleRelative);
+                    }
+                    else
+                    {
+                        psm1Path = Path.Combine(moduleBaseDir, moduleName + ".psm1");
+                    }
+
+                    if (!string.IsNullOrEmpty(psm1Path) && File.Exists(psm1Path))
+                    {
+                        IndexPsm1Functions(psm1Path, moduleName, commands);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore malformed manifest files.
+            }
+        }
+
+        private static void IndexPsm1Functions(string psm1Path, string moduleName, HashSet<string> commands)
+        {
+            try
+            {
+                var info = new FileInfo(psm1Path);
+                if (!info.Exists || info.Length > MaxPsm1AstScanBytes)
+                {
+                    return;
+                }
+
+                var ast = Parser.ParseFile(psm1Path, out _, out _);
+                if (ast == null)
+                {
+                    return;
+                }
+
+                foreach (var node in ast.FindAll(static n => n is FunctionDefinitionAst, searchNestedScriptBlocks: false))
+                {
+                    var fn = (FunctionDefinitionAst)node;
+                    if (!string.IsNullOrWhiteSpace(fn.Name))
+                    {
+                        AddModuleCommand(commands, moduleName, fn.Name);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore unreadable or malformed script modules.
+            }
+        }
+
+        private static void AddModuleCommand(HashSet<string> commands, string moduleName, string commandName)
+        {
+            commands.Add(commandName);
+            if (!string.IsNullOrEmpty(moduleName))
+            {
+                commands.Add(moduleName + "\\" + commandName);
+            }
         }
 
         private static HashSet<string> ParseWindowsExtensions(string pathExtEnv)
@@ -529,6 +801,7 @@ namespace Microsoft.PowerShell
             }
 
             EnsurePathIndexUpToDate();
+            EnsureModuleIndexUpToDate();
 
             long now = _clockTicks();
 
@@ -539,9 +812,15 @@ namespace Microsoft.PowerShell
                 return IsValidFileSystemPath(commandName, cwd, now);
             }
 
-            // Fast lock-free O(1) PATH index lookup (zero flicker for native binaries and scripts on PATH).
+            // Fast lock-free O(1) PATH and PSModulePath manifest index lookups (zero flicker).
             var pathCommands = _pathCommands;
             if (pathCommands != null && pathCommands.Contains(commandName))
+            {
+                return true;
+            }
+
+            var moduleCommands = _moduleCommands;
+            if (moduleCommands != null && moduleCommands.Contains(commandName))
             {
                 return true;
             }
@@ -562,13 +841,19 @@ namespace Microsoft.PowerShell
                 return true;
             }
 
-            // Queue for debounced validation on the pipeline thread.
+            // Queue for debounced validation on the pipeline thread. Only arm/reset the debounce
+            // timer when a newly-seen command is queued so typing arguments after a command does
+            // not repeatedly push back its validation timer.
+            bool addedPending = false;
             if (_pendingCommands.Count < MaxPendingCommands)
             {
-                _pendingCommands.Add(commandName);
+                addedPending = _pendingCommands.Add(commandName);
             }
 
-            _debounceTimer.Change(_debounceMs, Timeout.Infinite);
+            if (addedPending)
+            {
+                _debounceTimer.Change(_debounceMs, Timeout.Infinite);
+            }
             return false;
         }
 
@@ -586,7 +871,9 @@ namespace Microsoft.PowerShell
 
         internal bool ProcessPending(Func<string, bool> resolver)
         {
-            bool needsRender = Interlocked.Exchange(ref _pathIndexUpdated, 0) != 0;
+            bool needsRender =
+                Interlocked.Exchange(ref _pathIndexUpdated, 0) != 0 |
+                Interlocked.Exchange(ref _moduleIndexUpdated, 0) != 0;
 
             if (_pendingCommands.Count == 0 || resolver == null)
             {
@@ -594,11 +881,13 @@ namespace Microsoft.PowerShell
             }
 
             var pathCommands = _pathCommands;
+            var moduleCommands = _moduleCommands;
             long now = _clockTicks();
 
             foreach (var cmd in _pendingCommands)
             {
-                if (pathCommands != null && pathCommands.Contains(cmd))
+                if ((pathCommands != null && pathCommands.Contains(cmd)) ||
+                    (moduleCommands != null && moduleCommands.Contains(cmd)))
                 {
                     needsRender = true;
                     continue;
