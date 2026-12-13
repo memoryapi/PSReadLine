@@ -682,6 +682,137 @@ namespace Test
             }
         }
 
+        [Fact]
+        public void FilterCompletionMatches_RanksPrefixThenSubstringThenDescription_AndSkipsPathTooltips()
+        {
+            var items = new Collection<CompletionResult>
+            {
+                new CompletionResult("--all", "--all", CompletionResultType.ParameterName, "show hidden and dot files"),
+                new CompletionResult("--git-repos", "--git-repos", CompletionResultType.ParameterName, "list each git repo status"),
+                new CompletionResult("--repo-only", "--repo-only", CompletionResultType.ParameterName, "only repository entries"),
+                new CompletionResult("--status", "--status", CompletionResultType.ParameterName, "show repo summary"),
+            };
+
+            // Typing "repo" after "--": prefix ("--repo-only") first, then substring ("--git-repos"), then description ("--status")
+            var filtered = PSConsoleReadLine.FilterCompletionMatches(items, initialPrefix: "--", typedFilter: "repo", matchDescriptions: true);
+            Assert.Equal(new[] { "--repo-only", "--git-repos", "--status" }, filtered.Select(m => m.ListItemText).ToArray());
+
+            // Typing "hidden" matches "--all" via description
+            var descFiltered = PSConsoleReadLine.FilterCompletionMatches(items, initialPrefix: "--", typedFilter: "hidden", matchDescriptions: true);
+            Assert.Equal(new[] { "--all" }, descFiltered.Select(m => m.ListItemText).ToArray());
+
+            // File path items must NOT match parent folder names in their ToolTip
+            var pathItems = new Collection<CompletionResult>
+            {
+                new CompletionResult("notes.txt", "notes.txt", CompletionResultType.ProviderItem, @"C:\Users\admin\secret\notes.txt"),
+                new CompletionResult("secret-plan.txt", "secret-plan.txt", CompletionResultType.ProviderItem, @"C:\Users\admin\secret\secret-plan.txt"),
+            };
+            var pathFiltered = PSConsoleReadLine.FilterCompletionMatches(pathItems, initialPrefix: "", typedFilter: "secret", matchDescriptions: true);
+            Assert.Equal(new[] { "secret-plan.txt" }, pathFiltered.Select(m => m.ListItemText).ToArray());
+        }
+
+        [Fact]
+        public void MenuComplete_InteractiveSubstringAndDescriptionFiltering_WithBackspaceAndEnter()
+        {
+            var matches = new Collection<CompletionResult>
+            {
+                new CompletionResult("--absolute", "--absolute", CompletionResultType.ParameterName, "display entries with absolute path"),
+                new CompletionResult("--all", "--all", CompletionResultType.ParameterName, "show hidden and dot files"),
+                new CompletionResult("--git-repos", "--git-repos", CompletionResultType.ParameterName, "list git-repos status"),
+                new CompletionResult("--total-size", "--total-size", CompletionResultType.ParameterName, "show size of directory"),
+            };
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var bs = new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, ConsoleKey.A, false, false, false);
+
+            // Open `eza --<Tab>`, filter by substring "repo" (-> --git-repos), unwind 4x Backspace,
+            // then filter by description "hidden" (-> --all) and accept with Enter.
+            var result = RunMenuScenario(
+                width: 60,
+                height: 8,
+                prompt: "PS> ",
+                matches: matches,
+                out var screen,
+                Key('e'), Key('z'), Key('a'), Key(' '), Key('-'), Key('-'),
+                tab,
+                Key('r'), Key('e'), Key('p'), Key('o'),
+                bs, bs, bs, bs,
+                Key('h'), Key('i'), Key('d'), Key('d'), Key('e'), Key('n'),
+                enter);
+
+            Assert.Equal("eza --all", result);
+            Assert.StartsWith("PS> eza --all", screen.GetRow(0));
+            for (int r = 1; r < 8; r++)
+            {
+                Assert.True(string.IsNullOrWhiteSpace(screen.GetRow(r)), $"Row {r} had leftover text: '{screen.GetRow(r)}'");
+            }
+        }
+
+        [Fact]
+        public void MenuComplete_CursorStaysAtEnd_CtrlWDeletesWholeToken_AndZeroMatchHandlesWordVsDelimiter()
+        {
+            var pathMatches = new Collection<CompletionResult>
+            {
+                new CompletionResult("modules/applications/proton-vpn.nix", "modules/applications/proton-vpn.nix", CompletionResultType.ProviderItem, "modules/applications/proton-vpn.nix"),
+                new CompletionResult("modules/applications/audio-production.nix", "modules/applications/audio-production.nix", CompletionResultType.ProviderItem, "modules/applications/audio-production.nix"),
+            };
+
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var ctrlW = new ConsoleKeyInfo('\x17', ConsoleKey.W, false, false, true);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, ConsoleKey.A, false, false, false);
+
+            // 1. Open menu, filter with "pr" (matches prefix "proton-vpn.nix"), then press Ctrl+W:
+            //    Cursor must be at the end so UnixWordRubout/BackwardKillWord deletes the whole token with zero leftover "oton-vpn.nix".
+            var resultCtrlW = RunMenuScenario(
+                width: 90,
+                height: 8,
+                prompt: "PS> ",
+                matches: pathMatches,
+                out var screenCtrlW,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
+                tab,
+                Key('p'), Key('r'),
+                ctrlW,
+                enter);
+            Assert.Equal("nvim ", resultCtrlW);
+
+            // 2. Typing a non-matching word char ('x') on a prefix match truncates to initialPrefix + filterQuery + 'x'
+            var resultNewFile = RunMenuScenario(
+                width: 90,
+                height: 8,
+                prompt: "PS> ",
+                matches: pathMatches,
+                out _,
+                Key('n'), Key('v'), Key('i'), Key('m'), Key(' '),
+                Key('m'), Key('o'), Key('d'), Key('u'), Key('l'), Key('e'), Key('s'), Key('/'),
+                tab,
+                Key('p'), Key('r'), Key('x'),
+                enter);
+            Assert.Equal("nvim modules/applications/prx", resultNewFile);
+
+            // 3. Typing a delimiter ('=') on a filtered flag keeps the full selected flag and appends '='
+            var flagMatches = new Collection<CompletionResult>
+            {
+                new CompletionResult("--all", "--all", CompletionResultType.ParameterName, "show hidden files"),
+                new CompletionResult("--git-repos", "--git-repos", CompletionResultType.ParameterName, "list git repos"),
+            };
+            var resultDelim = RunMenuScenario(
+                width: 80,
+                height: 8,
+                prompt: "PS> ",
+                matches: flagMatches,
+                out _,
+                Key('e'), Key('z'), Key('a'), Key(' '), Key('-'), Key('-'),
+                tab,
+                Key('r'), Key('e'), Key('p'), Key('o'), Key('='),
+                enter);
+            Assert.Equal("eza --git-repos=", resultDelim);
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]

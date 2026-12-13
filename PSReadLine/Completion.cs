@@ -533,6 +533,8 @@ namespace Microsoft.PowerShell
             internal int LayoutBufferWidth;     // BufferWidth used for current column/row calculations
             internal int MaxItemWidth;          // cached max ListItemText cell width
             internal bool CanUseDescriptions;   // true if tooltips are meaningful and items are not all paths
+            internal string FilterQuery;        // active interactive filter text typed while menu is open
+            internal bool AllowFilterFooter;    // true when vertical space permits showing a filter footer line
 
             // Exact tracking of the last rendered rectangle for safe non-scrolling cleanup
             internal int LastRenderedTop = -1;
@@ -632,11 +634,13 @@ namespace Microsoft.PowerShell
                     int effectiveHeight = Math.Min(windowHeight, bufferHeight);
                     int availableHeight = effectiveHeight - bufferLines;
                     ComputeMenuPaging(Rows, availableHeight, out int newVisibleRows, out bool newAllowMore);
+                    bool newAllowFilterFooter = (availableHeight > newVisibleRows) || (newAllowMore && newVisibleRows < Rows);
 
-                    if (VisibleRows != newVisibleRows || AllowMoreIndicator != newAllowMore)
+                    if (VisibleRows != newVisibleRows || AllowMoreIndicator != newAllowMore || AllowFilterFooter != newAllowFilterFooter)
                     {
                         VisibleRows = newVisibleRows;
                         AllowMoreIndicator = newAllowMore;
+                        AllowFilterFooter = newAllowFilterFooter;
                         changed = true;
                     }
 
@@ -671,7 +675,8 @@ namespace Microsoft.PowerShell
                 int endRow = paging ? Math.Min(ScrollTop + VisibleRows, Rows) : Rows;
                 int drawnRows = Math.Max(0, endRow - startRow);
                 bool hasMoreIndicator = paging && AllowMoreIndicator && (endRow < Rows);
-                return drawnRows + (hasMoreIndicator ? 1 : 0);
+                bool hasFilterIndicator = !string.IsNullOrEmpty(FilterQuery) && AllowFilterFooter;
+                return drawnRows + ((hasMoreIndicator || hasFilterIndicator) ? 1 : 0);
             }
 
             public void DrawMenu(Menu previousMenu, bool menuSelect)
@@ -729,6 +734,8 @@ namespace Microsoft.PowerShell
                 // How many rows remain hidden below?
                 int hiddenBelow = Rows - endRow;
                 bool hasMoreIndicator = paging && AllowMoreIndicator && hiddenBelow > 0;
+                bool hasFilterIndicator = menuSelect && !string.IsNullOrEmpty(FilterQuery) && AllowFilterFooter;
+                bool hasFooter = hasMoreIndicator || hasFilterIndicator;
 
                 for (var visIdx = 0; visIdx < drawnRows; visIdx++)
                 {
@@ -776,7 +783,7 @@ namespace Microsoft.PowerShell
                     }
 
                     // Newline for all but the very last rendered line (when menuSelect) to avoid scroll
-                    bool isLastRendered = (visIdx == drawnRows - 1) && !hasMoreIndicator;
+                    bool isLastRendered = (visIdx == drawnRows - 1) && !hasFooter;
                     if (!isLastRendered || !menuSelect)
                     {
                         AdjustForPossibleScroll(1);
@@ -784,19 +791,32 @@ namespace Microsoft.PowerShell
                     }
                 }
 
-                // Draw the "…and N more rows" indicator (truncated to maxRowWidth so it never wraps)
-                if (hasMoreIndicator)
+                // Draw footer indicator (filter query and/or "…and N more rows"), truncated to maxRowWidth so it never wraps
+                if (hasFooter)
                 {
-                    string moreText = $"\u2026and {hiddenBelow} more rows";
-                    if (LengthInBufferCells(moreText) > maxRowWidth)
+                    string footerText;
+                    if (hasFilterIndicator && hasMoreIndicator)
                     {
-                        moreText = maxRowWidth <= 1
+                        footerText = $"filter: {FilterQuery} ({items.Count}) \u00b7 \u2026and {hiddenBelow} more rows";
+                    }
+                    else if (hasFilterIndicator)
+                    {
+                        footerText = $"filter: {FilterQuery} ({items.Count})";
+                    }
+                    else
+                    {
+                        footerText = $"\u2026and {hiddenBelow} more rows";
+                    }
+
+                    if (LengthInBufferCells(footerText) > maxRowWidth)
+                    {
+                        footerText = maxRowWidth <= 1
                             ? "\u2026"
-                            : SubstringByCells(moreText, maxRowWidth);
+                            : SubstringByCells(footerText, maxRowWidth);
                     }
 
                     console.Write("\x1b[90m");
-                    console.Write(moreText);
+                    console.Write(footerText);
                     console.Write(VTColorUtils.AnsiReset);
                     console.BlankRestOfLine();
 
@@ -807,7 +827,7 @@ namespace Microsoft.PowerShell
                     }
                 }
 
-                int totalRenderedNow = drawnRows + (hasMoreIndicator ? 1 : 0);
+                int totalRenderedNow = drawnRows + (hasFooter ? 1 : 0);
 
                 // Adjust previous bottom boundary for any scrolling that occurred during this draw,
                 // then clear leftover lines below the new menu WITHOUT scrolling.
@@ -1143,32 +1163,143 @@ namespace Microsoft.PowerShell
             return menu;
         }
 
-        private Collection<CompletionResult> FilterCompletions(CommandCompletion completion, string completionFilter)
+        private Collection<CompletionResult> FilterCompletions(
+            CommandCompletion completion,
+            string initialPrefix,
+            string typedFilter)
+        {
+            return FilterCompletionMatches(
+                completion.CompletionMatches,
+                initialPrefix,
+                typedFilter,
+                matchDescriptions: Options.ShowToolTips);
+        }
+
+        /// <summary>
+        /// Filters completion matches in-place across three ranked tiers (deduplicated, preserving relative order):
+        ///   1. Prefix matches on ListItemText or unquoted CompletionText.
+        ///   2. Substring matches on ListItemText or unquoted CompletionText (e.g. typing "repo" finds "--git-repos").
+        ///   3. Substring matches on non-path descriptions/tooltips when query length &gt;= 2 (e.g. "hidden" finds "--all").
+        /// </summary>
+        internal static Collection<CompletionResult> FilterCompletionMatches(
+            Collection<CompletionResult> matches,
+            string initialPrefix,
+            string typedFilter,
+            bool matchDescriptions)
         {
             var newMatches = new Collection<CompletionResult>();
-            var matches = completion.CompletionMatches;
+            if (matches == null || matches.Count == 0)
+            {
+                return newMatches;
+            }
 
-            bool consistentQuoting = IsConsistentQuoting(matches);
-            // add possible first quote to userCompletionText
+            initialPrefix ??= string.Empty;
+            typedFilter ??= string.Empty;
+            string fullFilter = initialPrefix + typedFilter;
+
+            bool consistentQuoting = IsConsistentQuotingStatic(matches);
+            string quotedFullFilter = fullFilter;
             if (consistentQuoting)
             {
                 var quote = matches[0].CompletionText[0];
                 if (IsSingleQuote(quote) || IsDoubleQuote(quote))
                 {
-                    completionFilter = quote + completionFilter;
+                    quotedFullFilter = quote + fullFilter;
                 }
             }
 
-            foreach (CompletionResult item in matches)
+            var added = new HashSet<int>();
+
+            // Tier 1: Prefix matches (classic MenuComplete behavior, ranked first)
+            for (int i = 0; i < matches.Count; i++)
             {
-                if (item.ListItemText.StartsWith(completionFilter, StringComparison.OrdinalIgnoreCase) ||
-                    GetUnquotedText(item, consistentQuoting).StartsWith(completionFilter, StringComparison.OrdinalIgnoreCase))
+                CompletionResult item = matches[i];
+                string unquoted = GetUnquotedText(item, consistentQuoting);
+                bool isPrefix =
+                    item.ListItemText.StartsWith(quotedFullFilter, StringComparison.OrdinalIgnoreCase) ||
+                    unquoted.StartsWith(quotedFullFilter, StringComparison.OrdinalIgnoreCase) ||
+                    (initialPrefix.Length > 0 && typedFilter.Length > 0 &&
+                     (item.ListItemText.StartsWith(typedFilter, StringComparison.OrdinalIgnoreCase) ||
+                      unquoted.StartsWith(typedFilter, StringComparison.OrdinalIgnoreCase)));
+
+                if (isPrefix && added.Add(i))
                 {
                     newMatches.Add(item);
                 }
             }
 
+            // Tier 2: Substring matches on item name / completion text
+            if (typedFilter.Length > 0)
+            {
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    if (added.Contains(i)) continue;
+                    CompletionResult item = matches[i];
+                    string unquoted = GetUnquotedText(item, consistentQuoting);
+                    if (item.ListItemText.IndexOf(typedFilter, StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        unquoted.IndexOf(typedFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        added.Add(i);
+                        newMatches.Add(item);
+                    }
+                }
+            }
+
+            // Tier 3: Substring matches on meaningful non-path descriptions/tooltips (ranked after item name matches)
+            if (matchDescriptions && typedFilter.Length >= 1)
+            {
+                for (int i = 0; i < matches.Count; i++)
+                {
+                    if (added.Contains(i)) continue;
+                    CompletionResult item = matches[i];
+                    if (item.ResultType == CompletionResultType.ProviderContainer ||
+                        item.ResultType == CompletionResultType.ProviderItem)
+                    {
+                        continue;
+                    }
+
+                    string tip = item.ToolTip?.Trim();
+                    if (!string.IsNullOrWhiteSpace(tip) &&
+                        !string.Equals(tip, item.ListItemText, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(tip, item.CompletionText, StringComparison.OrdinalIgnoreCase) &&
+                        tip.IndexOf(typedFilter, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        added.Add(i);
+                        newMatches.Add(item);
+                    }
+                }
+            }
+
             return newMatches;
+        }
+
+        private static bool IsConsistentQuotingStatic(Collection<CompletionResult> matches)
+        {
+            int quotedCompletions = matches.Count(match => IsQuoted(match.CompletionText));
+            return
+                quotedCompletions == 0 ||
+                (quotedCompletions == matches.Count &&
+                 quotedCompletions == matches.Count(
+                    m => m.CompletionText[0] == matches[0].CompletionText[0]));
+        }
+
+        private int ComputePrefixTruncationLength(CompletionResult currentMenuItem, string userCompletionText)
+        {
+            int textLen = currentMenuItem.CompletionText.Length;
+            if (userCompletionText.Length == 0)
+            {
+                return (textLen > 0 && (IsSingleQuote(currentMenuItem.CompletionText[0]) || IsDoubleQuote(currentMenuItem.CompletionText[0]))) ? 1 : 0;
+            }
+
+            int pos = FindUserCompletionTextPosition(currentMenuItem, userCompletionText);
+            return pos >= 0 ? Math.Min(pos + userCompletionText.Length, textLen) : -1;
+        }
+
+        private static bool IsMenuExitDelimiter(char c)
+        {
+            return c == '=' || c == ';' || c == '|' || c == '&' ||
+                   c == '>' || c == '<' || c == ',' || c == ':' ||
+                   c == ')' || c == ']' || c == '}';
         }
 
         private int FindUserCompletionTextPosition(CompletionResult match, string userCompletionText)
@@ -1300,7 +1431,6 @@ namespace Microsoft.PowerShell
             bool undo = false;
 
             int savedUserMark = _mark;
-            _visualSelectionCommandCount++;
 
             // Get the unambiguous prefix, possibly removing the first quote
             var userCompletionText = GetUnambiguousPrefix(menu.MenuItems, out var ambiguous);
@@ -1313,6 +1443,8 @@ namespace Microsoft.PowerShell
                 }
             }
 
+            var initialPrefix = userCompletionText;
+            var filterQuery = string.Empty;
             var userInitialCompletionLength = userCompletionText.Length;
 
             bool processingKeys = true;
@@ -1324,15 +1456,6 @@ namespace Microsoft.PowerShell
                 if (menu.CurrentSelection != previousSelection)
                 {
                     var currentMenuItem = menu.CurrentMenuItem;
-                    int curPos = FindUserCompletionTextPosition(currentMenuItem, userCompletionText);
-                    if (userCompletionText.Length == 0 &&
-                        (IsSingleQuote(currentMenuItem.CompletionText[0]) || IsDoubleQuote(currentMenuItem.CompletionText[0])))
-                    {
-                        curPos++;
-                    }
-
-                    // set mark to the end of UserCompletion but in real completion (because of .\ and so on)
-                    _mark = completions.ReplacementIndex + curPos + userCompletionText.Length;
 
                     int initialYBeforeReplace = _initialY;
                     DoReplacementForCompletion(currentMenuItem, completions);
@@ -1342,7 +1465,10 @@ namespace Microsoft.PowerShell
                         menu.NotifyExternalScroll(replaceScroll);
                     }
 
-                    ExchangePointAndMark();
+                    // Keep cursor consistently at the end of the selected completion (Fish/Zsh style)
+                    // rather than mid-word, so editing chords like Ctrl+W / Alt+Backspace act on the
+                    // full token and cycling between prefix and substring matches never jumps the cursor.
+                    _mark = _current;
 
                     // Recompute layout & paging AFTER replacement (and on any terminal resize) so a
                     // wrapped command line or smaller terminal never pushes the prompt off-screen.
@@ -1438,27 +1564,8 @@ namespace Microsoft.PowerShell
                 else if (nextKey == Keys.PageUp) { menu.MovePageUp(); _scrollChanged = menu.EnsureSelectionVisible(); }
                 else if (nextKey == Keys.Tab)
                 {
-                    // Search for possible unambiguous common prefix.
-                    string unAmbiguousText = GetUnambiguousPrefix(menu.MenuItems, out ambiguous);
-                    int userComplPos = unAmbiguousText.IndexOf(userCompletionText, StringComparison.OrdinalIgnoreCase);
-
-                    // ... If found - advance IncrementalCompletion ...
-                    if (unAmbiguousText.Length > 0 && userComplPos >= 0 &&
-                        unAmbiguousText.Length > (userComplPos + userCompletionText.Length))
-                    {
-                        userCompletionText = unAmbiguousText.Substring(userComplPos);
-                        _current = completions.ReplacementIndex +
-                                   FindUserCompletionTextPosition(menu.MenuItems[menu.CurrentSelection], userCompletionText) +
-                                   userCompletionText.Length;
-                        Render();
-                        Ding();
-                    }
-                    // ... if no - usual Tab behaviour
-                    else
-                    {
-                        menu.MoveN(1);
-                        _scrollChanged = menu.EnsureSelectionVisible();
-                    }
+                    menu.MoveN(1);
+                    _scrollChanged = menu.EnsureSelectionVisible();
                 }
                 else if (nextKey == Keys.ShiftTab)
                 {
@@ -1479,13 +1586,22 @@ namespace Microsoft.PowerShell
                     if (menuStack.Count > 1)
                     {
                         previousSelection = -1;
-                        userCompletionText = userCompletionText.Substring(0, userCompletionText.Length - 1);
-
-                        Menu newMenu = menuStack.Peek();
-                        int pos = FindUserCompletionTextPosition(newMenu.CurrentMenuItem, userCompletionText);
-                        if (pos >= 0)
+                        bool popMenu = true;
+                        if (filterQuery.Length > 0)
                         {
-                            newMenu = menuStack.Pop();
+                            filterQuery = filterQuery.Substring(0, filterQuery.Length - 1);
+                            userCompletionText = initialPrefix + filterQuery;
+                        }
+                        else if (userCompletionText.Length > 0)
+                        {
+                            userCompletionText = userCompletionText.Substring(0, userCompletionText.Length - 1);
+                            Menu peekMenu = menuStack.Peek();
+                            popMenu = FindUserCompletionTextPosition(peekMenu.CurrentMenuItem, userCompletionText) >= 0;
+                        }
+
+                        if (popMenu)
+                        {
+                            Menu newMenu = menuStack.Pop();
                             var endBuf = ConvertOffsetToPoint(_buffer.Length);
                             int bufLines = Math.Max(1, endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount);
                             newMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
@@ -1493,13 +1609,6 @@ namespace Microsoft.PowerShell
 
                             menu = newMenu;
                         }
-                        // else {
-                        //     We should not pop the stack yet. The updated user completion text contains characters
-                        //     that are not included in the selected item of the menu at the top of stack. This may
-                        //     happen when the user pressed a 'Tab' before this 'Backspace', which updated the user
-                        //     completion text to include the unambiguous common prefix of the available completion
-                        //     candidates. In this case, we should stay in the current menu.
-                        // }
                     }
                     else if (menuStack.Count == 1)
                     {
@@ -1522,14 +1631,12 @@ namespace Microsoft.PowerShell
                 {
                     bool prependNextKey = false;
                     int cursorAdjustment = 0;
-                    bool truncateCurrentCompletion = false;
-                    bool keepSelection = false;
+                    int truncateToLength = -1;
 
                     var currentMenuItem = menu.CurrentMenuItem;
                     if (IsDoneWithCompletions(currentMenuItem, nextKey))
                     {
                         processingKeys = false;
-                        ExchangePointAndMark(); // cursor to the end of Completion
                         if (nextKey != Keys.Enter)
                         {
                             if (currentMenuItem.ResultType == CompletionResultType.ProviderContainer)
@@ -1549,12 +1656,16 @@ namespace Microsoft.PowerShell
                     }
                     else if (nextKey.KeyChar > 0 && !char.IsControl(nextKey.KeyChar))
                     {
-                        userCompletionText += nextKey.KeyChar;
-                        // filter out matches and redraw menu
-                        var newMatches = FilterCompletions(completions, userCompletionText);
+                        string nextFilterQuery = filterQuery + nextKey.KeyChar;
+                        // filter out matches in-place across prefix, substring, and description tiers
+                        var newMatches = FilterCompletions(completions, initialPrefix, nextFilterQuery);
                         if (newMatches.Count > 0)
                         {
+                            filterQuery = nextFilterQuery;
+                            userCompletionText = initialPrefix + filterQuery;
+
                             var newMenu = CreateCompletionMenu(newMatches);
+                            newMenu.FilterQuery = filterQuery;
                             var endBuf = ConvertOffsetToPoint(_buffer.Length);
                             int bufLines = Math.Max(1, endBuf.Y - _initialY + 1 + _options.ExtraPromptLineCount);
                             newMenu.UpdateLayout(_console.BufferWidth, _console.WindowHeight, _console.BufferHeight, bufLines, menuSelect: true);
@@ -1578,54 +1689,40 @@ namespace Microsoft.PowerShell
                         {
                             processingKeys = false;
                             prependNextKey = true;
-                            // we exit loop with current completion up to cursor
-                            truncateCurrentCompletion = true;
-                            if (userInitialCompletionLength == 0)
+
+                            // Smart 0-match exit:
+                            // - Delimiters/operators (e.g. '=', ';', '|') or substring/description matches keep the full selected item.
+                            // - Typing a non-matching word char on a prefix match truncates back to initialPrefix + filterQuery
+                            //   (e.g. typing 'x' after 'modules/applications/pr' -> 'modules/applications/prx').
+                            if (!IsMenuExitDelimiter(nextKey.KeyChar))
                             {
-                                undo = true;
+                                if (userInitialCompletionLength == 0 && filterQuery.Length == 0)
+                                {
+                                    undo = true;
+                                }
+                                else
+                                {
+                                    truncateToLength = ComputePrefixTruncationLength(currentMenuItem, userCompletionText);
+                                }
                             }
                         }
                     }
-                    else // exit with any other Key chord
+                    else // exit with any other Key chord (e.g. Ctrl+W, Alt+Backspace, Ctrl+U)
                     {
                         processingKeys = false;
                         prependNextKey = true;
-
-                        // without this branch experience doesn't look naturally
-                        if (_dispatchTable.TryGetValue(nextKey, out var handler) &&
-                            (
-                                handler.Action == CopyOrCancelLine ||
-                                handler.Action == Cut ||
-                                handler.Action == DeleteChar ||
-                                handler.Action == Paste
-                            )
-                        )
-                        {
-                            keepSelection = true;
-                        }
                     }
 
                     if (!processingKeys) // time to exit loop
                     {
-                        if (truncateCurrentCompletion && !undo)
+                        if (truncateToLength >= 0 && !undo)
                         {
-                            CompletionResult r = new CompletionResult(currentMenuItem
-                                .CompletionText.Substring(0, _current - completions.ReplacementIndex));
+                            CompletionResult r = new CompletionResult(currentMenuItem.CompletionText.Substring(0, truncateToLength));
                             DoReplacementForCompletion(r, completions);
                         }
-                        if (keepSelection)
-                        {
-                            _visualSelectionCommandCount = 1;
-                        }
-                        else
-                        {
-                            _visualSelectionCommandCount = 0;
-                            // if mark was set after cursor, it restored in uninspected position, because text before mark now longer
-                            // should we correct it ? I think not, beause any other text insertion does not correct it
-                            _mark = savedUserMark;
-                        }
-                        // without render all key chords that just move cursor leave selection visible, but it can be wrong
-                        if (!undo && !keepSelection)
+                        _visualSelectionCommandCount = 0;
+                        _mark = savedUserMark;
+                        if (!undo)
                         {
                             Render();
                         }
