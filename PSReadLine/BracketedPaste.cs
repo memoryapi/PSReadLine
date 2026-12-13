@@ -154,6 +154,62 @@ namespace Microsoft.PowerShell
             pendingEndKeys.Clear();
         }
 
+        internal bool HasQueuedNonTabKey()
+        {
+            if (_queuedKeys.Count > 0)
+            {
+                foreach (var k in _queuedKeys)
+                {
+                    if (k != Keys.Tab)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            return _console.KeyAvailable;
+        }
+
+        private bool IsUnbracketedPasteBurst()
+        {
+            return Options.EnableBracketedPaste
+                && !IsRunningCI(_console)
+                && (_queuedKeys.Count > 0 || _console.KeyAvailable);
+        }
+
+        /// <summary>
+        /// In unbracketed terminal paste bursts (such as Windows Terminal ConPTY without
+        /// ENABLE_VIRTUAL_TERMINAL_INPUT), prevent pasted Tab characters from invoking slow
+        /// completion and prevent pasted printable characters from firing custom scriptblock handlers.
+        /// </summary>
+        private bool TryHandleUnbracketedPasteKey(PSKeyInfo key)
+        {
+            if (!Options.EnableBracketedPaste || IsRunningCI(_console))
+            {
+                return false;
+            }
+
+            if (key == Keys.Tab && HasQueuedNonTabKey())
+            {
+                Insert("    ");
+                return true;
+            }
+
+            if (key.KeyChar >= ' ' &&
+                !key.Control &&
+                !key.Alt &&
+                (_queuedKeys.Count > 0 || _console.KeyAvailable) &&
+                _dispatchTable.TryGetValue(key, out var handler) &&
+                handler.ScriptBlock != null)
+            {
+                SelfInsert(key.AsConsoleKeyInfo(), null);
+                return true;
+            }
+
+            return false;
+        }
+
         /// <summary>
         /// Detect and consume a terminal bracketed paste sequence (<c>\x1b[200~</c> ... <c>\x1b[201~</c>).
         /// Supports both raw <c>Escape + '['</c> sequences (Windows VT / tests) and <c>Alt + '['</c>

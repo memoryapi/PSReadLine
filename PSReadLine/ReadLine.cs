@@ -627,7 +627,7 @@ namespace Microsoft.PowerShell
                 try
                 {
                     var key = ReadKey(allowDeferredRender: true);
-                    if (TryHandleBracketedPaste(key))
+                    if (TryHandleBracketedPaste(key) || TryHandleUnbracketedPasteKey(key))
                     {
                         continue;
                     }
