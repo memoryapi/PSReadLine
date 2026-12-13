@@ -413,6 +413,7 @@ namespace Microsoft.PowerShell
             case nameof(BackwardDeleteWord):
             case nameof(BackwardKillInput):
             case nameof(BackwardKillLine):
+            case nameof(BackwardKillPathComponent):
             case nameof(BackwardKillWord):
             case nameof(CancelLine):
             case nameof(CapitalizeWord):
@@ -437,6 +438,7 @@ namespace Microsoft.PowerShell
             case nameof(InsertLineBelow):
             case nameof(InvertCase):
             case nameof(KillLine):
+            case nameof(KillPathComponent):
             case nameof(KillRegion):
             case nameof(KillWord):
             case nameof(Paste):
@@ -514,10 +516,12 @@ namespace Microsoft.PowerShell
                 return KeyHandlerGroup.Basic;
 
             case nameof(BackwardChar):
+            case nameof(BackwardPathComponent):
             case nameof(BackwardWord):
             case nameof(BeginningOfLine):
             case nameof(EndOfLine):
             case nameof(ForwardChar):
+            case nameof(ForwardPathComponent):
             case nameof(ForwardWord):
             case nameof(GotoBrace):
             case nameof(GotoColumn):

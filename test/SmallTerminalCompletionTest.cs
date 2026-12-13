@@ -1312,6 +1312,115 @@ namespace Test
             }
         }
 
+        [Fact]
+        public void PathComponent_MovementAndKillMatchFishBoundariesAndQuotePairs()
+        {
+            // 1. Direct boundary checks (backward)
+            string p1 = "~/.config";
+            int b1 = PSConsoleReadLine.FindBackwardPathComponentPoint(p1, p1.Length);
+            Assert.Equal("~/", p1.Substring(0, b1));
+            Assert.Equal("", p1.Substring(0, PSConsoleReadLine.FindBackwardPathComponentPoint(p1, b1)));
+
+            string p2 = "~/.config/nixos/";
+            int s1 = PSConsoleReadLine.FindBackwardPathComponentPoint(p2, p2.Length);
+            Assert.Equal("~/.config/", p2.Substring(0, s1));
+            int s2 = PSConsoleReadLine.FindBackwardPathComponentPoint(p2, s1);
+            Assert.Equal("~/", p2.Substring(0, s2));
+            int s3 = PSConsoleReadLine.FindBackwardPathComponentPoint(p2, s2);
+            Assert.Equal("", p2.Substring(0, s3));
+
+            string p3 = "eza --format=json";
+            int f1 = PSConsoleReadLine.FindBackwardPathComponentPoint(p3, p3.Length);
+            Assert.Equal("eza --format=", p3.Substring(0, f1));
+            int f2 = PSConsoleReadLine.FindBackwardPathComponentPoint(p3, f1);
+            Assert.Equal("eza ", p3.Substring(0, f2));
+
+            // 2. Direct boundary checks (forward)
+            string p4 = "nvim ~/.config/nixos/flake.nix";
+            int n1 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, 0);
+            Assert.Equal("nvim", p4.Substring(0, n1));
+            int n2 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, n1);
+            Assert.Equal("nvim ~", p4.Substring(0, n2));
+            int n3 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, n2);
+            Assert.Equal("nvim ~/.config", p4.Substring(0, n3));
+            int n4 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, n3);
+            Assert.Equal("nvim ~/.config/nixos", p4.Substring(0, n4));
+            int n5 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, n4);
+            Assert.Equal(p4, p4.Substring(0, n5));
+
+            // 3. Interactive end-to-end: BackwardKillPathComponent, KillPathComponent, BackwardPathComponent, ForwardPathComponent
+            var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+            var singleton = singletonField.GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+            var origConsole = consoleField.GetValue(singleton);
+            var origMock = mockField.GetValue(singleton);
+
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            var left = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false);
+            var ctrlW = new ConsoleKeyInfo('\x17', ConsoleKey.W, false, false, true);
+            var ctrlD = new ConsoleKeyInfo('\x04', ConsoleKey.D, false, false, true);
+            var ctrlB = new ConsoleKeyInfo('\x02', ConsoleKey.B, false, false, true);
+            var ctrlF = new ConsoleKeyInfo('\x06', ConsoleKey.F, false, false, true);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, 0, false, false, false);
+
+            try
+            {
+                mockField.SetValue(singleton, new FakeCompleter((input, cursor) => new CommandCompletion(new Collection<CompletionResult>(), -1, 0, 0)));
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs });
+                PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+w" }, PSConsoleReadLine.BackwardKillPathComponent, "", "");
+                PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+d" }, PSConsoleReadLine.KillPathComponent, "", "");
+                PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+b" }, PSConsoleReadLine.BackwardPathComponent, "", "");
+                PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+f" }, PSConsoleReadLine.ForwardPathComponent, "", "");
+
+                // 3a. `~/.config` + Ctrl+W -> `~/` (does not leave `~/.`)
+                var sA = new VirtualScreenConsole(80, 6);
+                sA.Write("PS> ");
+                foreach (char c in "cd ~/.config") sA.EnqueueKey(Key(c));
+                sA.EnqueueKey(ctrlW);
+                sA.EnqueueKey(enter);
+                consoleField.SetValue(singleton, sA);
+                Assert.Equal("cd ~/", PSConsoleReadLine.ReadLine(null, null, null));
+
+                // 3b. Quoted path `cd '.\--double-dash\|'`: 1st Ctrl+W -> `cd '.\|'`, 2nd Ctrl+W cleans up empty quotes -> `cd `
+                var sB = new VirtualScreenConsole(80, 6);
+                sB.Write("PS> ");
+                foreach (char c in "cd '.\\--double-dash\\'") sB.EnqueueKey(Key(c));
+                sB.EnqueueKey(left); // cursor inside closing quote
+                sB.EnqueueKey(ctrlW);
+                sB.EnqueueKey(enter);
+                consoleField.SetValue(singleton, sB);
+                Assert.Equal("cd '.\\'", PSConsoleReadLine.ReadLine(null, null, null));
+
+                var sC = new VirtualScreenConsole(80, 6);
+                sC.Write("PS> ");
+                foreach (char c in "cd '.\\--double-dash\\'") sC.EnqueueKey(Key(c));
+                sC.EnqueueKey(left);
+                sC.EnqueueKey(ctrlW);
+                sC.EnqueueKey(ctrlW);
+                sC.EnqueueKey(enter);
+                consoleField.SetValue(singleton, sC);
+                Assert.Equal("cd ", PSConsoleReadLine.ReadLine(null, null, null));
+
+                // 3c. Movement + forward KillPathComponent: `nvim ~/.config/nixos/flake.nix`, back 2 (`~/.config/|nixos/flake.nix`), kill 1 (`nixos`) -> `nvim ~/.config//flake.nix`
+                var sD = new VirtualScreenConsole(80, 6);
+                sD.Write("PS> ");
+                foreach (char c in "nvim ~/.config/nixos/flake.nix") sD.EnqueueKey(Key(c));
+                sD.EnqueueKey(ctrlB); // before flake.nix
+                sD.EnqueueKey(ctrlB); // before nixos/
+                sD.EnqueueKey(ctrlF); // after nixos
+                sD.EnqueueKey(ctrlD); // kills /flake.nix
+                sD.EnqueueKey(enter);
+                consoleField.SetValue(singleton, sD);
+                Assert.Equal("nvim ~/.config/nixos", PSConsoleReadLine.ReadLine(null, null, null));
+            }
+            finally
+            {
+                consoleField.SetValue(singleton, origConsole);
+                mockField.SetValue(singleton, origMock);
+            }
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]
