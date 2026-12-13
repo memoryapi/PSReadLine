@@ -748,14 +748,14 @@ namespace Microsoft.PowerShell
                         if (row < items.Count)
                         {
                             var item = items[row];
-                            string left = GetMenuItem(item.ListItemText, ItemColumnWidth);
+                            string left = HighlightMenuFilterMatch(GetMenuItem(item.ListItemText, ItemColumnWidth), FilterQuery);
                             console.Write(left);
                             cells += ItemColumnWidth;
 
                             // Write description if we have space
                             if (DescColumnWidth > 0)
                             {
-                                string desc = GetDescriptionText(item, DescColumnWidth);
+                                string desc = GetDescriptionText(item, DescColumnWidth, FilterQuery);
                                 console.Write(desc);
                                 cells += DescColumnWidth;
                             }
@@ -771,7 +771,7 @@ namespace Microsoft.PowerShell
                             {
                                 break;
                             }
-                            console.Write(GetMenuItem(items[index].ListItemText, ColumnWidth));
+                            console.Write(HighlightMenuFilterMatch(GetMenuItem(items[index].ListItemText, ColumnWidth), FilterQuery));
                             cells += ColumnWidth;
                         }
                     }
@@ -970,14 +970,14 @@ namespace Microsoft.PowerShell
                     // Highlight just the item column portion
                     int width = Math.Min(ItemColumnWidth, maxWriteWidth);
                     if (select) console.Write(Singleton.Options._selectionColor);
-                    console.Write(GetMenuItem(listItem, width));
+                    console.Write(HighlightMenuFilterMatch(GetMenuItem(listItem, width), FilterQuery));
                     if (select) console.Write(VTColorUtils.AnsiReset);
                 }
                 else
                 {
                     int width = Math.Min(ColumnWidth, maxWriteWidth);
                     if (select) console.Write(Singleton.Options._selectionColor);
-                    console.Write(GetMenuItem(listItem, width));
+                    console.Write(HighlightMenuFilterMatch(GetMenuItem(listItem, width), FilterQuery));
                     if (select) console.Write(VTColorUtils.AnsiReset);
                 }
 
@@ -1379,10 +1379,39 @@ namespace Microsoft.PowerShell
         }
 
         /// <summary>
+        /// Highlights the first case-insensitive occurrence of <paramref name="filterQuery"/> inside
+        /// <paramref name="text"/> using SGR attributes that preserve any surrounding selection/color style.
+        /// </summary>
+        internal static string HighlightMenuFilterMatch(
+            string text,
+            string filterQuery,
+            string highlightStart = "\x1b[1;4m",
+            string highlightEnd = "\x1b[22;24m")
+        {
+            if (string.IsNullOrEmpty(filterQuery) || string.IsNullOrEmpty(text))
+            {
+                return text;
+            }
+
+            int idx = text.IndexOf(filterQuery, StringComparison.OrdinalIgnoreCase);
+            if (idx < 0)
+            {
+                return text;
+            }
+
+            int end = idx + filterQuery.Length;
+            return text.Substring(0, idx)
+                + highlightStart
+                + text.Substring(idx, filterQuery.Length)
+                + highlightEnd
+                + text.Substring(end);
+        }
+
+        /// <summary>
         /// Returns a formatted description string for display in description layout.
         /// Format: "  (description)" padded/truncated to fit descColumnWidth.
         /// </summary>
-        private static string GetDescriptionText(CompletionResult item, int descColumnWidth)
+        private static string GetDescriptionText(CompletionResult item, int descColumnWidth, string filterQuery = null)
         {
             if (descColumnWidth <= 0)
             {
@@ -1414,9 +1443,16 @@ namespace Microsoft.PowerShell
                 formattedLen = LengthInBufferCells(formatted);
             }
 
+            // Highlight matching filter text inside dimmed descriptions (bold + underline + default fg, then restore dimmed gray)
+            string renderedFormatted = HighlightMenuFilterMatch(
+                formatted,
+                filterQuery,
+                highlightStart: "\x1b[1;4;39m",
+                highlightEnd: "\x1b[22;24;90m");
+
             int padding = Math.Max(0, descColumnWidth - formattedLen);
             // Right-align: put padding on the left
-            string result = Spaces(padding) + "\x1b[90m" + formatted + VTColorUtils.AnsiReset;
+            string result = Spaces(padding) + "\x1b[90m" + renderedFormatted + VTColorUtils.AnsiReset;
             return result;
         }
 

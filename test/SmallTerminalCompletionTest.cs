@@ -813,6 +813,46 @@ namespace Test
             Assert.Equal("eza --git-repos=", resultDelim);
         }
 
+        [Fact]
+        public void HighlightMenuFilterMatch_HighlightsMatchedSpanWithoutBleed()
+        {
+            Assert.Equal(
+                "modules/applications/\x1b[1;4mpr\x1b[22;24moton-vpn.nix  ",
+                PSConsoleReadLine.HighlightMenuFilterMatch("modules/applications/proton-vpn.nix  ", "pr"));
+
+            Assert.Equal(
+                "modules/applications/audio-\x1b[1;4mpr\x1b[22;24moduction.nix  ",
+                PSConsoleReadLine.HighlightMenuFilterMatch("modules/applications/audio-production.nix  ", "PR"));
+
+            // No match or empty query leaves string unchanged
+            Assert.Equal("--all  ", PSConsoleReadLine.HighlightMenuFilterMatch("--all  ", "hidden"));
+            Assert.Equal("--all  ", PSConsoleReadLine.HighlightMenuFilterMatch("--all  ", ""));
+
+            // Interactive menu renders underline on the exact matched cells in both item names and descriptions
+            var flagMatches = new Collection<CompletionResult>
+            {
+                new CompletionResult("--all", "--all", CompletionResultType.ParameterName, "show hidden files"),
+                new CompletionResult("--git-repos", "--git-repos", CompletionResultType.ParameterName, "list git repos"),
+            };
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, ConsoleKey.A, false, false, false);
+
+            var res = RunMenuScenario(
+                width: 60,
+                height: 6,
+                prompt: "PS> ",
+                matches: flagMatches,
+                out var screen,
+                Key('e'), Key('z'), Key('a'), Key(' '), Key('-'), Key('-'),
+                tab,
+                Key('h'), Key('i'), Key('d'),
+                enter);
+
+            Assert.Equal("eza --all", res);
+            Assert.Contains("\x1b[1;4;39mhid\x1b[22;24;90m", screen.RawOutput);
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]
