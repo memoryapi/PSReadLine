@@ -46,6 +46,10 @@ namespace Microsoft.PowerShell
             {
                 Options.EmitOsc133Marks = options.EmitOsc133Marks;
             }
+            if (options._enableBracketedPaste.HasValue)
+            {
+                Options.EnableBracketedPaste = options.EnableBracketedPaste;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;

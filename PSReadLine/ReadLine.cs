@@ -493,6 +493,7 @@ namespace Microsoft.PowerShell
                         _singleton.Initialize(runspace, engineIntrinsics);
                     }
 
+                    _singleton.EnableBracketedPasteMode();
                     _singleton._readLineReady = true;
                     _singleton._cancelReadCancellationToken = cancellationToken;
                     return _singleton.InputLoop();
@@ -574,6 +575,7 @@ namespace Microsoft.PowerShell
                         // and some operating systems, it can cause a hang.
                         if (!_singleton._closingWaitHandle.WaitOne(0))
                         {
+                            _singleton.DisableBracketedPasteMode();
                             console.OutputEncoding = _singleton._initialOutputEncoding;
 
                             bool IsValid(ConsoleColor color)
@@ -625,6 +627,10 @@ namespace Microsoft.PowerShell
                 try
                 {
                     var key = ReadKey(allowDeferredRender: true);
+                    if (TryHandleBracketedPaste(key))
+                    {
+                        continue;
+                    }
                     ProcessOneKey(key, _dispatchTable, ignoreIfNoAction: false, arg: null);
                 }
                 catch (LineAcceptedException)
@@ -712,8 +718,10 @@ namespace Microsoft.PowerShell
 
         T CallPossibleExternalApplication<T>(Func<T> func)
         {
+            bool wasBracketedPasteEnabled = _bracketedPasteModeEnabled;
             try
             {
+                DisableBracketedPasteMode();
                 _console.OutputEncoding = _initialOutputEncoding;
                 return RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
                     ? PlatformWindows.CallPossibleExternalApplication(func)
@@ -724,6 +732,10 @@ namespace Microsoft.PowerShell
                 if (!_skipOutputEncodingChange)
                 {
                     _console.OutputEncoding = Encoding.UTF8;
+                }
+                if (wasBracketedPasteEnabled)
+                {
+                    EnableBracketedPasteMode();
                 }
             }
         }

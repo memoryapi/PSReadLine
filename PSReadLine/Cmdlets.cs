@@ -127,6 +127,7 @@ namespace Microsoft.PowerShell
         public const bool DefaultHistorySearchFuzzy = false;
         public const bool DefaultUnderlineValidPaths = true;
         public const bool DefaultEmitOsc133Marks = false;
+        public const bool DefaultEnableBracketedPaste = true;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -212,6 +213,7 @@ namespace Microsoft.PowerShell
             HistorySearchFuzzy = DefaultHistorySearchFuzzy;
             UnderlineValidPaths = DefaultUnderlineValidPaths;
             EmitOsc133Marks = DefaultEmitOsc133Marks;
+            EnableBracketedPaste = DefaultEnableBracketedPaste;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
             DingTone = DefaultDingTone;
@@ -353,6 +355,7 @@ namespace Microsoft.PowerShell
         public bool HistorySearchFuzzy { get; set; }
         public bool UnderlineValidPaths { get; set; }
         public bool EmitOsc133Marks { get; set; }
+        public bool EnableBracketedPaste { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -741,6 +744,14 @@ namespace Microsoft.PowerShell
             set => _emitOsc133Marks = value;
         }
         internal SwitchParameter? _emitOsc133Marks;
+
+        [Parameter]
+        public SwitchParameter EnableBracketedPaste
+        {
+            get => _enableBracketedPaste.GetValueOrDefault();
+            set => _enableBracketedPaste = value;
+        }
+        internal SwitchParameter? _enableBracketedPaste;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]

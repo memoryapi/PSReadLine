@@ -231,8 +231,8 @@ namespace Microsoft.PowerShell
                 control = false;
                 break;
             case 0xA:
-                consoleKey = (ConsoleKey)0xA;
-                control = false;
+                consoleKey = ConsoleKey.J;
+                control = true;
                 break;
             case 0xD:
                 consoleKey = ConsoleKey.Enter;
@@ -568,6 +568,26 @@ namespace Microsoft.PowerShell
                 // Complete the two digit number.
                 n = n * 10 + ((int)ch - (int)'0');
                 ch = GetSeqChar(chIndex);
+
+                // Pass bracketed paste start/end sequences (^[[200~ and ^[[201~) through
+                // intact so BracketedPaste.cs can handle them without ProcessAltSequence mangling them.
+                if (n == 20 && (ch == '0' || ch == '1'))
+                {
+                    ++chIndex;
+                    if (_addKeyIndex == chIndex)
+                    {
+                        return true;
+                    }
+
+                    if (GetSeqChar(chIndex) == '~')
+                    {
+                        _readKeyIndexFrom = 0;
+                        _readKeyIndexTo = _addKeyIndex;
+                        return true;
+                    }
+
+                    return false;
+                }
             }
             // Some terminals allow modifiers for these characters, so parse them.
             // They are the same as the other sequences, listed in `_escBracketModifiers`.

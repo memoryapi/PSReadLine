@@ -973,6 +973,140 @@ namespace Test
             Assert.Equal("echo 'b'", res4);
         }
 
+        [Fact]
+        public void BracketedPaste_MultiLineNormalizedSingleUndoAndNoPrematureAccept()
+        {
+            var esc = new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false);
+            var altOpenBracket = new ConsoleKeyInfo('[', ConsoleKey.Oem4, false, true, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            static ConsoleKeyInfo Key(char c) => new ConsoleKeyInfo(c, 0, false, false, false);
+
+            static List<ConsoleKeyInfo> KeysForString(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else if (c == '\n') list.Add(new ConsoleKeyInfo('\n', ConsoleKey.J, false, false, true));
+                    else if (c == '\t') list.Add(new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false));
+                    else list.Add(Key(c));
+                }
+                return list;
+            }
+
+            // 1. Raw VT ESC[200~ ... ESC[201~ with CRLF + trailing LF inserts both lines without executing line 1.
+            var seq1 = new List<ConsoleKeyInfo> { esc };
+            seq1.AddRange(KeysForString("[200~echo one\r\necho two\n"));
+            seq1.Add(esc);
+            seq1.AddRange(KeysForString("[201~"));
+            seq1.Add(enter);
+
+            var res1 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _, seq1.ToArray());
+            Assert.Equal("echo one\necho two", res1);
+
+            // 2. Single Undo undoes the entire pasted block in one shot.
+            {
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var singleton = singletonField.GetValue(null);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+                var ctrlZ = new ConsoleKeyInfo('\x1a', ConsoleKey.Z, false, false, true);
+
+                try
+                {
+                    var s = new VirtualScreenConsole(80, 8);
+                    s.Write("PS> ");
+                    var seq2 = new List<ConsoleKeyInfo>();
+                    seq2.AddRange(KeysForString("pre "));
+                    seq2.Add(esc);
+                    seq2.AddRange(KeysForString("[200~line1\nline2\n"));
+                    seq2.Add(esc);
+                    seq2.AddRange(KeysForString("[201~"));
+                    seq2.Add(ctrlZ);
+                    seq2.Add(enter);
+                    foreach (var k in seq2) s.EnqueueKey(k);
+
+                    consoleField.SetValue(singleton, s);
+                    mockField.SetValue(singleton, new FakeCompleter((input, cursor) => new CommandCompletion(new Collection<CompletionResult>(), -1, 0, 0)));
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Windows, EnableBracketedPaste = true });
+
+                    var res2 = PSConsoleReadLine.ReadLine(null, null, null);
+                    Assert.Equal("pre ", res2);
+                }
+                finally
+                {
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+
+            // 3. Unix .NET StdInReader style Alt+[ + 200~ ... Alt+[ + 201~ with Tab and custom key handler ('!').
+            {
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var singleton = singletonField.GetValue(null);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+
+                bool bangHandlerFired = false;
+                try
+                {
+                    var s = new VirtualScreenConsole(80, 8);
+                    s.Write("PS> ");
+                    var seq3 = new List<ConsoleKeyInfo> { altOpenBracket };
+                    seq3.AddRange(KeysForString("200~if ($true) {\n\techo 'hi!'\n}\n"));
+                    seq3.Add(altOpenBracket);
+                    seq3.AddRange(KeysForString("201~"));
+                    seq3.Add(enter);
+                    foreach (var k in seq3) s.EnqueueKey(k);
+
+                    consoleField.SetValue(singleton, s);
+                    mockField.SetValue(singleton, new FakeCompleter((input, cursor) => new CommandCompletion(new Collection<CompletionResult>(), -1, 0, 0)));
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption { EditMode = EditMode.Emacs, EnableBracketedPaste = true });
+                    PSConsoleReadLine.SetKeyHandler(new[] { "!" }, (k, a) => { bangHandlerFired = true; }, "TestBang", "");
+
+                    var res3 = PSConsoleReadLine.ReadLine(null, null, null);
+                    Assert.False(bangHandlerFired);
+                    Assert.Equal("if ($true) {\n    echo 'hi!'\n}", res3);
+                }
+                finally
+                {
+                    PSConsoleReadLine.RemoveKeyHandler(new[] { "!" });
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+
+            // 4. Partial bracketed-paste prefix mismatch (Alt+[ + 20z) prepends all consumed keys in exact order.
+            var seq4 = new List<ConsoleKeyInfo> { Key('x'), altOpenBracket, Key('2'), Key('0'), Key('z'), enter };
+            var res4 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq4.ToArray());
+            Assert.Equal("x[20z", res4);
+
+            // 5. WindowsAnsiCharMap passes ESC[200~ and ESC[201~ through intact as 6 literal keys.
+            var charMap = new WindowsAnsiCharMap(escapeTimeout: 100);
+            foreach (var marker in new[] { "\x1b[200~", "\x1b[201~" })
+            {
+                var emitted = new List<char>();
+                foreach (char c in marker)
+                {
+                    var ck = c == '\x1b'
+                        ? new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false)
+                        : Key(c);
+                    charMap.ProcessKey(ck);
+                    while (charMap.KeyAvailable)
+                    {
+                        var outKey = charMap.ReadKey();
+                        Assert.False((outKey.Modifiers & ConsoleModifiers.Alt) != 0);
+                        emitted.Add(outKey.KeyChar);
+                    }
+                }
+                Assert.Equal(marker, new string(emitted.ToArray()));
+            }
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]

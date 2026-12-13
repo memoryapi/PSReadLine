@@ -318,6 +318,17 @@ namespace Microsoft.PowerShell
         {
             using var _ = _prediction.DisableScoped();
 
+            // If more keys are already queued behind Enter (e.g., an unbracketed multi-line paste
+            // burst in ConPTY/Windows Terminal), insert a newline instead of prematurely executing
+            // the first line.
+            if (Options.EnableBracketedPaste &&
+                !IsRunningCI(_console) &&
+                (_queuedKeys.Count > 0 || _console.KeyAvailable))
+            {
+                Insert('\n');
+                return false;
+            }
+
             ParseInput();
             if (_parseErrors.Any(e => e.IncompleteInput))
             {
