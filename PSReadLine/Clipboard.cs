@@ -5,6 +5,7 @@ Copyright (c) Microsoft Corporation.  All rights reserved.
 using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 namespace Microsoft.PowerShell.Internal
@@ -12,13 +13,42 @@ namespace Microsoft.PowerShell.Internal
     static class Clipboard
     {
         private static bool? _clipboardSupported;
-        // Used if an external clipboard is not available, e.g. if xclip is missing.
+        private static string _cachedWaylandDisplay;
+        private static int _cachedLinuxBackendIndex = -1;
+        // Used if an external clipboard is not available, e.g. if wl-copy/xclip is missing.
         // This is useful for testing in CI as well.
         private static string _internalClipboard;
 
-        private static string StartProcess(bool collectOutput, string tool, string args, string stdin = null)
+        private static readonly UTF8Encoding s_utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        internal static (string Tool, string Args)[] GetLinuxClipboardCandidates(bool forGet, string waylandDisplay)
         {
-            string stdout;
+            var wl = forGet
+                ? ("wl-paste", "--no-newline")
+                : ("wl-copy", string.Empty);
+            var xclip = forGet
+                ? ("xclip", "-selection clipboard -out")
+                : ("xclip", "-selection clipboard -in");
+            var xsel = forGet
+                ? ("xsel", "--clipboard --output")
+                : ("xsel", "--clipboard --input");
+
+            if (!string.IsNullOrEmpty(waylandDisplay))
+            {
+                return new[] { wl, xclip, xsel };
+            }
+
+            return new[] { xclip, xsel, wl };
+        }
+
+        private static bool TryStartProcess(
+            bool collectOutput,
+            string tool,
+            string args,
+            string stdin,
+            out string stdout)
+        {
+            stdout = string.Empty;
             bool redirectInput = !string.IsNullOrEmpty(stdin);
 
             ProcessStartInfo startInfo = new()
@@ -31,6 +61,15 @@ namespace Microsoft.PowerShell.Internal
                 Arguments = args
             };
 
+            if (collectOutput)
+            {
+                startInfo.StandardOutputEncoding = s_utf8NoBom;
+            }
+            if (redirectInput)
+            {
+                startInfo.StandardInputEncoding = s_utf8NoBom;
+            }
+
             using (Process process = new())
             {
                 process.StartInfo = startInfo;
@@ -40,24 +79,77 @@ namespace Microsoft.PowerShell.Internal
                 }
                 catch (System.ComponentModel.Win32Exception)
                 {
-                    _clipboardSupported = false;
-                    PSConsoleReadLine.Ding();
-                    return string.Empty;
+                    return false;
                 }
 
                 if (redirectInput)
                 {
-                    process.StandardInput.Write(stdin);
-                    process.StandardInput.Close();
+                    try
+                    {
+                        process.StandardInput.Write(stdin);
+                        process.StandardInput.Close();
+                    }
+                    catch (System.IO.IOException)
+                    {
+                    }
                 }
 
-                stdout = collectOutput ? process.StandardOutput.ReadToEnd() : string.Empty;
-                process.WaitForExit(250);
-
-                _clipboardSupported = process.ExitCode == 0;
+                if (collectOutput)
+                {
+                    stdout = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit(250);
+                    // Non-zero exit from wl-paste/xclip usually means the clipboard is empty
+                    // or holds non-text data; return empty string without disabling the backend.
+                    if (process.HasExited && process.ExitCode != 0)
+                    {
+                        stdout = string.Empty;
+                    }
+                }
+                else
+                {
+                    // Tools like wl-copy and xclip may fork/stay alive to serve the selection,
+                    // so never access ExitCode unless the process actually exited.
+                    process.WaitForExit(250);
+                }
             }
 
-            return stdout;
+            return true;
+        }
+
+        private static string RunLinuxClipboard(bool collectOutput, string stdin = null)
+        {
+            string waylandDisplay = Environment.GetEnvironmentVariable("WAYLAND_DISPLAY");
+            var candidates = GetLinuxClipboardCandidates(forGet: collectOutput, waylandDisplay);
+
+            if (!string.Equals(waylandDisplay, _cachedWaylandDisplay, StringComparison.Ordinal))
+            {
+                _cachedWaylandDisplay = waylandDisplay;
+                _cachedLinuxBackendIndex = -1;
+            }
+
+            int cached = _cachedLinuxBackendIndex;
+            if (cached >= 0 && cached < candidates.Length)
+            {
+                if (TryStartProcess(collectOutput, candidates[cached].Tool, candidates[cached].Args, stdin, out string cachedOut))
+                {
+                    return cachedOut;
+                }
+                _cachedLinuxBackendIndex = -1;
+            }
+
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                if (TryStartProcess(collectOutput, candidates[i].Tool, candidates[i].Args, stdin, out string output))
+                {
+                    _cachedLinuxBackendIndex = i;
+                    _clipboardSupported = true;
+                    return output;
+                }
+            }
+
+            _clipboardSupported = false;
+            PSConsoleReadLine.Ding();
+            return string.Empty;
         }
 
         public static string GetText()
@@ -68,8 +160,6 @@ namespace Microsoft.PowerShell.Internal
                 return _internalClipboard ?? "";
             }
 
-            string tool = "";
-            string args = "";
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 string clipboardText = "";
@@ -78,12 +168,17 @@ namespace Microsoft.PowerShell.Internal
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                tool = "xclip";
-                args = "-selection clipboard -out";
+                return RunLinuxClipboard(collectOutput: true);
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
-                tool = "pbpaste";
+                if (!TryStartProcess(collectOutput: true, "pbpaste", string.Empty, stdin: null, out string output))
+                {
+                    _clipboardSupported = false;
+                    PSConsoleReadLine.Ding();
+                    return string.Empty;
+                }
+                return output;
             }
             else
             {
@@ -91,8 +186,6 @@ namespace Microsoft.PowerShell.Internal
                 PSConsoleReadLine.Ding();
                 return "";
             }
-
-            return StartProcess(collectOutput: true, tool, args);
         }
 
         public static void SetText(string text)
@@ -106,8 +199,6 @@ namespace Microsoft.PowerShell.Internal
                 return;
             }
 
-            string tool = "";
-            string args = "";
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
                 ExecuteOnStaThread(() => SetClipboardData(Tuple.Create(text, CF_UNICODETEXT)));
@@ -115,24 +206,28 @@ namespace Microsoft.PowerShell.Internal
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                tool = "xclip";
-                args = "-selection clipboard -in";
+                RunLinuxClipboard(collectOutput: false, stdin: text);
+                if (_clipboardSupported == false)
+                {
+                    _internalClipboard = text;
+                }
+                return;
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
             {
-                tool = "pbcopy";
+                if (!TryStartProcess(collectOutput: false, "pbcopy", string.Empty, stdin: text, out _))
+                {
+                    _clipboardSupported = false;
+                    _internalClipboard = text;
+                    PSConsoleReadLine.Ding();
+                }
+                return;
             }
             else
             {
                 _clipboardSupported = false;
                 PSConsoleReadLine.Ding();
                 return;
-            }
-
-            StartProcess(collectOutput: false, tool, args, text);
-            if (_clipboardSupported == false)
-            {
-                _internalClipboard = text;
             }
         }
 

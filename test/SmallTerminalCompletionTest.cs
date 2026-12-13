@@ -1107,6 +1107,30 @@ namespace Test
             }
         }
 
+        [Fact]
+        public void LinuxClipboardCandidates_PreferWaylandWhenDisplaySetAndFallbackToX11()
+        {
+            var wlGet = Clipboard.GetLinuxClipboardCandidates(forGet: true, waylandDisplay: "wayland-1");
+            Assert.Equal(("wl-paste", "--no-newline"), wlGet[0]);
+            Assert.Equal("xclip", wlGet[1].Tool);
+            Assert.Equal("xsel", wlGet[2].Tool);
+
+            var wlSet = Clipboard.GetLinuxClipboardCandidates(forGet: false, waylandDisplay: "wayland-1");
+            Assert.Equal(("wl-copy", string.Empty), wlSet[0]);
+            Assert.Equal("xclip", wlSet[1].Tool);
+            Assert.Equal("xsel", wlSet[2].Tool);
+
+            var x11Get = Clipboard.GetLinuxClipboardCandidates(forGet: true, waylandDisplay: null);
+            Assert.Equal("xclip", x11Get[0].Tool);
+            Assert.Equal("xsel", x11Get[1].Tool);
+            Assert.Equal("wl-paste", x11Get[2].Tool);
+
+            var x11Set = Clipboard.GetLinuxClipboardCandidates(forGet: false, waylandDisplay: "");
+            Assert.Equal("xclip", x11Set[0].Tool);
+            Assert.Equal("xsel", x11Set[1].Tool);
+            Assert.Equal("wl-copy", x11Set[2].Tool);
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]
