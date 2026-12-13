@@ -1131,6 +1131,62 @@ namespace Test
             Assert.Equal("wl-copy", x11Set[2].Tool);
         }
 
+        [Fact]
+        public void AutoIndent_IndentsNestedBlocksOutdentsClosersAndSkipsStrings()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else if (c == '\b') list.Add(new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            try
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoIndent = true });
+
+                // 1. Single if block auto-indents body by 4 spaces and auto-outdents closing '}' to column 0.
+                var res1 = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\rWrite-Host 'hi'\r}\r").ToArray());
+                Assert.Equal("if ($true) {\n    Write-Host 'hi'\n}", res1);
+
+                // 2. Nested blocks indent to 4 then 8 spaces, and step back 8 -> 4 -> 0 on closing '}'.
+                var res2 = RunMenuScenario(80, 12, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\rif ($x) {\recho ok\r}\r}\r").ToArray());
+                Assert.Equal("if ($true) {\n    if ($x) {\n        echo ok\n    }\n}", res2);
+
+                // 3. Multi-line string literal inside a block must NOT receive injected leading spaces.
+                var res3 = RunMenuScenario(80, 12, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\r$s = \"line1\rline2\"\r}\r").ToArray());
+                Assert.Equal("if ($true) {\n    $s = \"line1\nline2\"\n}", res3);
+
+                // 4. Soft-tab Backspace on auto-indented continuation line removes one 4-space indent level at once.
+                var res4 = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\r\b}\r").ToArray());
+                Assert.Equal("if ($true) {\n}", res4);
+
+                // 5. Braces inside strings or comments do not affect nesting depth.
+                Parser.ParseInput("echo '{' # {\n", out Token[] tokens, out _);
+                Assert.True(PSConsoleReadLine.TryComputeAutoIndentDepth(tokens, "echo '{' # {\n".Length, out int commentDepth));
+                Assert.Equal(0, commentDepth);
+
+                // 6. AutoIndent = false preserves raw unindented behavior.
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoIndent = false });
+                var res6 = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\recho ok\r}\r").ToArray());
+                Assert.Equal("if ($true) {\necho ok\n}", res6);
+            }
+            finally
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoIndent = false });
+            }
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]

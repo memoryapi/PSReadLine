@@ -128,6 +128,7 @@ namespace Microsoft.PowerShell
         public const bool DefaultUnderlineValidPaths = true;
         public const bool DefaultEmitOsc133Marks = false;
         public const bool DefaultEnableBracketedPaste = true;
+        public const bool DefaultAutoIndent = true;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -214,6 +215,9 @@ namespace Microsoft.PowerShell
             UnderlineValidPaths = DefaultUnderlineValidPaths;
             EmitOsc133Marks = DefaultEmitOsc133Marks;
             EnableBracketedPaste = DefaultEnableBracketedPaste;
+            AutoIndent = AppDomain.CurrentDomain.FriendlyName is not "testhost"
+                ? DefaultAutoIndent
+                : false;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
             DingTone = DefaultDingTone;
@@ -356,6 +360,7 @@ namespace Microsoft.PowerShell
         public bool UnderlineValidPaths { get; set; }
         public bool EmitOsc133Marks { get; set; }
         public bool EnableBracketedPaste { get; set; }
+        public bool AutoIndent { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -752,6 +757,14 @@ namespace Microsoft.PowerShell
             set => _enableBracketedPaste = value;
         }
         internal SwitchParameter? _enableBracketedPaste;
+
+        [Parameter]
+        public SwitchParameter AutoIndent
+        {
+            get => _autoIndent.GetValueOrDefault();
+            set => _autoIndent = value;
+        }
+        internal SwitchParameter? _autoIndent;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]

@@ -50,6 +50,10 @@ namespace Microsoft.PowerShell
             {
                 Options.EnableBracketedPaste = options.EnableBracketedPaste;
             }
+            if (options._autoIndent.HasValue)
+            {
+                Options.AutoIndent = options.AutoIndent;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;

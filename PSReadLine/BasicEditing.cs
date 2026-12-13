@@ -46,7 +46,7 @@ namespace Microsoft.PowerShell
             {
                 Insert(new string(keyChar, count));
             }
-            else
+            else if (!_singleton.TryInsertClosingDelimiterWithAutoOutdent(keyChar))
             {
                 Insert(keyChar);
             }
@@ -188,6 +188,10 @@ namespace Microsoft.PowerShell
             {
                 int qty = arg as int? ?? 1;
                 if (qty < 1) return; // Ignore useless counts
+                if (qty == 1 && _singleton.TryBackwardDeleteAutoIndent())
+                {
+                    return;
+                }
                 qty = Math.Min(qty, _singleton._current);
 
                 int startDeleteIndex = _singleton._current - qty;
@@ -330,7 +334,7 @@ namespace Microsoft.PowerShell
             ParseInput();
             if (_parseErrors.Any(e => e.IncompleteInput))
             {
-                Insert('\n');
+                InsertNewlineWithAutoIndent();
                 return false;
             }
 
@@ -595,7 +599,14 @@ namespace Microsoft.PowerShell
         /// </summary>
         public static void AddLine(ConsoleKeyInfo? key = null, object arg = null)
         {
-            Insert('\n');
+            if (_singleton.IsUnbracketedPasteBurst())
+            {
+                Insert('\n');
+            }
+            else
+            {
+                _singleton.InsertNewlineWithAutoIndent();
+            }
         }
 
         /// <summary>
