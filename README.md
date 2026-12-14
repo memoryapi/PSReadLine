@@ -10,7 +10,7 @@ Most of the code added in this fork was written with AI assistance (primarily **
 
 ## Added Features
 
-* **Invalid command highlighting (`InvalidCommand` color):** Highlights commands that do not exist on `PATH` or in the current PowerShell session as you type, using an async `PATH` index and cached command validation.
+* **Invalid command highlighting (`InvalidCommand` color):** Highlights commands that do not exist on `PATH`, in auto-loadable `PSModulePath` module manifests, or in the current PowerShell session as you type, using async background indexes and cached validation.
 * **Valid path underlining (`-UnderlineValidPaths`):** Underlines existing file and directory path arguments while typing.
 * **Paged & filterable completion menu:** Paged description layout with small-terminal overflow handling, plus live in-menu filtering across item names and descriptions with matched-substring highlighting.
 * **Fuzzy history search (`-HistorySearchFuzzy`):** Substring/fuzzy matching for `HistorySearchBackward` and `HistorySearchForward`.
@@ -37,7 +37,7 @@ Set-PSReadLineOption `
 
 | Option | Default | Description |
 | :--- | :--- | :--- |
-| `-Colors @{ InvalidCommand = ... }` | `Red` | Color for commands not found on `PATH` or in the session |
+| `-Colors @{ InvalidCommand = ... }` | `Red` | Color for commands not found on `PATH`, in `PSModulePath` manifests, or in the session |
 | `-HistorySearchFuzzy` | `$false` | Enable fuzzy/substring matching in history search |
 | `-UnderlineValidPaths` | `$true` | Underline existing file and directory paths while typing |
 | `-EnableBracketedPaste` | `$true` | Enable bracketed paste and multi-line paste burst protection |
