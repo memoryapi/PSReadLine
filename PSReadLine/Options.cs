@@ -54,6 +54,10 @@ namespace Microsoft.PowerShell
             {
                 Options.AutoIndent = options.AutoIndent;
             }
+            if (options._autoPair.HasValue)
+            {
+                Options.AutoPair = options.AutoPair;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;

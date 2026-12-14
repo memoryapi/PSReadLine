@@ -1421,6 +1421,101 @@ namespace Test
             }
         }
 
+        [Fact]
+        public void AutoPair_SmartPairingSkipOverBackspaceSplitEnterAndContextGuards()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else if (c == '\b') list.Add(new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            var left = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false);
+            var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            var shiftLeft = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, true, false, false);
+
+            try
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoPair = true, AutoIndent = true });
+
+                // 1. Auto-pair + skip-over for quotes and nested brackets, plus `"don't"` guard (no doubled `'`).
+                var r1 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo \"don't\" (1 + [int](2))\r").ToArray());
+                Assert.Equal("echo \"don't\" (1 + [int](2))", r1);
+
+                // 2. PowerShell subexpression `$(...)` inside double-quoted string pairs and skips over cleanly.
+                var r2 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo \"Sum = $(1 + 2)\"\r").ToArray());
+                Assert.Equal("echo \"Sum = $(1 + 2)\"", r2);
+
+                // 3. Never auto-pair before a word char (`echo |hello` + `'` -> single quote, not `''hello`).
+                var seq3 = new List<ConsoleKeyInfo>();
+                seq3.AddRange(KeysFor("echo hello"));
+                for (int i = 0; i < 5; i++) seq3.Add(left);
+                seq3.Add(new ConsoleKeyInfo('\'', 0, false, false, false));
+                seq3.Add(right); // move inside word, add closing quote at end to keep syntax valid
+                for (int i = 0; i < 4; i++) seq3.Add(right);
+                seq3.Add(new ConsoleKeyInfo('\'', 0, false, false, false));
+                seq3.Add(enter);
+                var r3 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _, seq3.ToArray());
+                Assert.Equal("echo 'hello'", r3);
+
+                // 4. Never auto-pair quotes after word chars (`it's`), inside comments (`# it's (ok`), or escaped backticks (`` `[ ``).
+                var r4 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo ok # it's (comment\r").ToArray());
+                Assert.Equal("echo ok # it's (comment", r4);
+
+                var r4b = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo `[\r").ToArray());
+                Assert.Equal("echo `[", r4b);
+
+                // 5. Empty bracket pair Backspace deletes both chars (`(`, BS, `[`, BS, `{`, BS -> empty).
+                var r5 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo (\b[\b{\b'\b\"\bok\r").ToArray());
+                Assert.Equal("echo ok", r5);
+
+                // 6. Split-brace Enter inside `{|}` expands into 3-line indented block (including nested!).
+                var r6 = RunMenuScenario(80, 12, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\rWrite-Host 'hi'\r").ToArray());
+                Assert.Equal("if ($true) {\n    Write-Host 'hi'\n}", r6);
+
+                var r6Nested = RunMenuScenario(80, 14, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("if ($true) {\rif ($x) {\recho ok\r").ToArray());
+                Assert.Equal("if ($true) {\n    if ($x) {\n        echo ok\n    }\n}", r6Nested);
+
+                // 7. Here-string `@"` does NOT auto-insert a second `"` on line 1.
+                var r7Here = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("$s = @\"\rhello\r\"@\r").ToArray());
+                Assert.Equal("$s = @\"\nhello\n\"@", r7Here);
+
+                // 8. Visual selection wrapping: select `hello` and press `'` -> `'hello'`.
+                var seq8 = new List<ConsoleKeyInfo>();
+                seq8.AddRange(KeysFor("echo hello"));
+                for (int i = 0; i < 5; i++) seq8.Add(shiftLeft);
+                seq8.Add(new ConsoleKeyInfo('\'', 0, false, false, false));
+                seq8.Add(enter);
+                var r8 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _, seq8.ToArray());
+                Assert.Equal("echo 'hello'", r8);
+
+                // 9. AutoPair = false disables auto-pairing cleanly (typing `(` then BS leaves no stray `)`).
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoPair = false, AutoIndent = false });
+                var r9 = RunMenuScenario(80, 8, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("echo (\bok\r").ToArray());
+                Assert.Equal("echo ok", r9);
+            }
+            finally
+            {
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption { AutoPair = false, AutoIndent = false });
+            }
+        }
+
         [Theory]
         [InlineData(10, 0, 0, false)]
         [InlineData(10, -2, 0, false)]

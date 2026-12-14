@@ -39,6 +39,10 @@ namespace Microsoft.PowerShell
 
             if (_singleton._visualSelectionCommandCount > 0)
             {
+                if (count == 1 && _singleton.TryWrapSelectionWithAutoPair(keyChar))
+                {
+                    return;
+                }
                 _singleton.GetRegion(out var start, out var length);
                 Replace(start, length, new string(keyChar, count));
             }
@@ -46,7 +50,8 @@ namespace Microsoft.PowerShell
             {
                 Insert(new string(keyChar, count));
             }
-            else if (!_singleton.TryInsertClosingDelimiterWithAutoOutdent(keyChar))
+            else if (!_singleton.TryInsertClosingDelimiterWithAutoOutdent(keyChar) &&
+                     !_singleton.TryHandleAutoPairSelfInsert(keyChar))
             {
                 Insert(keyChar);
             }
@@ -188,7 +193,7 @@ namespace Microsoft.PowerShell
             {
                 int qty = arg as int? ?? 1;
                 if (qty < 1) return; // Ignore useless counts
-                if (qty == 1 && _singleton.TryBackwardDeleteAutoIndent())
+                if (qty == 1 && (_singleton.TryBackwardDeleteEmptyBracketPair() || _singleton.TryBackwardDeleteAutoIndent()))
                 {
                     return;
                 }
@@ -328,6 +333,11 @@ namespace Microsoft.PowerShell
             if (IsUnbracketedPasteBurst())
             {
                 Insert('\n');
+                return false;
+            }
+
+            if (TrySplitEmptyPairWithAutoIndent())
+            {
                 return false;
             }
 
@@ -603,7 +613,7 @@ namespace Microsoft.PowerShell
             {
                 Insert('\n');
             }
-            else
+            else if (!_singleton.TrySplitEmptyPairWithAutoIndent())
             {
                 _singleton.InsertNewlineWithAutoIndent();
             }
