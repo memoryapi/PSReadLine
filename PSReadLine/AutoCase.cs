@@ -16,10 +16,24 @@ namespace Microsoft.PowerShell
         private const int AutoCaseMaxDirEntries = 512;
         private static readonly long AutoCaseDirCacheTtlTicks = TimeSpan.FromSeconds(2).Ticks;
         private static readonly char[] s_autoCaseInvalidPathChars = { '*', '?', '<', '>', '"', '|', '\0', '\r', '\n' };
+        private static readonly char[] s_autoCaseQuotingChars = { ' ', '\t', '\'', '"', '`', '$', '(', ')', '{', '}', ';', '&', ',', '[', ']', '#', '@' };
+
+        internal readonly struct AutoCaseDirEntry
+        {
+            public readonly string Name;
+            public readonly bool IsDirectory;
+
+            public AutoCaseDirEntry(string name, bool isDirectory)
+            {
+                Name = name;
+                IsDirectory = isDirectory;
+            }
+        }
 
         private sealed class AutoCaseDirCacheEntry
         {
             public string[] SortedNames;
+            public AutoCaseDirEntry[] SortedEntries;
             public bool TooLarge;
             public long ExpiresAtTicks;
         }
@@ -690,6 +704,18 @@ namespace Microsoft.PowerShell
 
         private string[] GetCachedDirectoryEntries(string dirPath)
         {
+            var entry = GetOrLoadCachedDirectoryEntry(dirPath);
+            return entry == null || entry.TooLarge ? null : entry.SortedNames;
+        }
+
+        private AutoCaseDirEntry[] GetCachedDirectoryInfos(string dirPath)
+        {
+            var entry = GetOrLoadCachedDirectoryEntry(dirPath);
+            return entry == null || entry.TooLarge ? null : entry.SortedEntries;
+        }
+
+        private AutoCaseDirCacheEntry GetOrLoadCachedDirectoryEntry(string dirPath)
+        {
             if (string.IsNullOrEmpty(dirPath))
             {
                 return null;
@@ -698,18 +724,20 @@ namespace Microsoft.PowerShell
             long now = DateTime.UtcNow.Ticks;
             if (_autoCaseDirCache.TryGetValue(dirPath, out var cached) && now < cached.ExpiresAtTicks)
             {
-                return cached.TooLarge ? null : cached.SortedNames;
+                return cached;
             }
 
-            string[] sorted = null;
+            string[] sortedNames = null;
+            AutoCaseDirEntry[] sortedEntries = null;
             bool tooLarge = false;
 
             try
             {
-                if (Directory.Exists(dirPath))
+                var dirInfo = new DirectoryInfo(dirPath);
+                if (dirInfo.Exists)
                 {
-                    var list = new List<string>(64);
-                    foreach (var fullPath in Directory.EnumerateFileSystemEntries(dirPath))
+                    var list = new List<AutoCaseDirEntry>(64);
+                    foreach (var fsInfo in dirInfo.EnumerateFileSystemInfos())
                     {
                         if (list.Count >= AutoCaseMaxDirEntries)
                         {
@@ -717,17 +745,23 @@ namespace Microsoft.PowerShell
                             break;
                         }
 
-                        string name = Path.GetFileName(fullPath);
+                        string name = fsInfo.Name;
                         if (!string.IsNullOrEmpty(name))
                         {
-                            list.Add(name);
+                            bool isDir = (fsInfo.Attributes & FileAttributes.Directory) != 0;
+                            list.Add(new AutoCaseDirEntry(name, isDir));
                         }
                     }
 
                     if (!tooLarge && list.Count > 0)
                     {
-                        sorted = list.ToArray();
-                        Array.Sort(sorted, StringComparer.OrdinalIgnoreCase);
+                        list.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+                        sortedEntries = list.ToArray();
+                        sortedNames = new string[sortedEntries.Length];
+                        for (int i = 0; i < sortedEntries.Length; i++)
+                        {
+                            sortedNames[i] = sortedEntries[i].Name;
+                        }
                     }
                 }
             }
@@ -741,14 +775,384 @@ namespace Microsoft.PowerShell
                 _autoCaseDirCache.Clear();
             }
 
-            _autoCaseDirCache[dirPath] = new AutoCaseDirCacheEntry
+            var result = new AutoCaseDirCacheEntry
             {
-                SortedNames = sorted,
+                SortedNames = sortedNames,
+                SortedEntries = sortedEntries,
                 TooLarge = tooLarge,
                 ExpiresAtTicks = now + AutoCaseDirCacheTtlTicks
             };
+            _autoCaseDirCache[dirPath] = result;
+            return result;
+        }
 
-            return tooLarge ? null : sorted;
+        /// <summary>
+        /// Provides a Fish-style fallback inline prediction from in-memory command indexes or
+        /// cached filesystem entries when neither history nor plugin predictors return a match.
+        /// </summary>
+        internal string TryGetFallbackInlineSuggestion(string userInput)
+        {
+            if (!Options.AutoCaseCorrection ||
+                string.IsNullOrEmpty(userInput) ||
+                _ast == null ||
+                userInput.IndexOf('\n') >= 0 ||
+                char.IsWhiteSpace(userInput[userInput.Length - 1]))
+            {
+                return null;
+            }
+
+            int inputLen = userInput.Length;
+
+            foreach (var node in _ast.FindAll(static n => n is CommandAst, searchNestedScriptBlocks: true))
+            {
+                var cmdAst = (CommandAst)node;
+                var elements = cmdAst.CommandElements;
+                if (elements == null || elements.Count == 0)
+                {
+                    continue;
+                }
+
+                // 1. Bare command token at end of input (`get-psdr` -> `Get-PSDrive`, `blueman` -> `blueman-adapters`).
+                if (elements[0] is StringConstantExpressionAst cmdNameAst &&
+                    cmdNameAst.StringConstantType == StringConstantType.BareWord &&
+                    cmdNameAst.Extent.EndOffset == inputLen)
+                {
+                    int start = cmdNameAst.Extent.StartOffset;
+                    if (start < 0 || start >= inputLen)
+                    {
+                        return null;
+                    }
+
+                    string tokenText = userInput.Substring(start);
+                    string suggestion;
+                    if (CommandValidator.IsFileSystemPathCommand(tokenText))
+                    {
+                        string cwd = GetLocalFileSystemDirectoryForAutoCase();
+                        suggestion = TryGetPathSuggestionCore(tokenText, cwd, directoriesOnly: false, Path.DirectorySeparatorChar, GetCachedDirectoryInfos);
+                    }
+                    else
+                    {
+                        suggestion = _commandValidator?.TryGetCommandSuggestion(tokenText, _engineIntrinsics);
+                    }
+
+                    if (!string.IsNullOrEmpty(suggestion) &&
+                        suggestion.Length > tokenText.Length &&
+                        suggestion.StartsWith(tokenText, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return userInput.Substring(0, start) + suggestion;
+                    }
+
+                    return null;
+                }
+
+                // 2. Bare path argument token at end of input (`cd do` -> `cd Documents/`, `mkdir do` -> `mkdir Documents/`).
+                for (int i = 1; i < elements.Count; i++)
+                {
+                    if (elements[i] is not StringConstantExpressionAst argAst ||
+                        argAst.StringConstantType != StringConstantType.BareWord ||
+                        argAst.Extent.EndOffset != inputLen)
+                    {
+                        continue;
+                    }
+
+                    int start = argAst.Extent.StartOffset;
+                    if (start < 0 || start >= inputLen)
+                    {
+                        return null;
+                    }
+
+                    string tokenText = userInput.Substring(start);
+                    if (tokenText.Length == 0 ||
+                        tokenText[0] == '-' ||
+                        tokenText.IndexOfAny(s_autoCaseInvalidPathChars) >= 0)
+                    {
+                        return null;
+                    }
+
+                    string cwd = GetLocalFileSystemDirectoryForAutoCase();
+                    if (string.IsNullOrEmpty(cwd))
+                    {
+                        return null;
+                    }
+
+                    bool dirsOnly = IsDirectoryOnlyCommand(cmdAst.GetCommandName());
+                    string suggestion = TryGetPathSuggestionCore(tokenText, cwd, dirsOnly, Path.DirectorySeparatorChar, GetCachedDirectoryInfos);
+                    if (!string.IsNullOrEmpty(suggestion) &&
+                        suggestion.Length > tokenText.Length &&
+                        suggestion.StartsWith(tokenText, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return userInput.Substring(0, start) + suggestion;
+                    }
+
+                    return null;
+                }
+            }
+
+            return null;
+        }
+
+        private static bool IsDirectoryOnlyCommand(string commandName)
+        {
+            if (string.IsNullOrEmpty(commandName))
+            {
+                return false;
+            }
+
+            return string.Equals(commandName, "cd", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(commandName, "Set-Location", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(commandName, "sl", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(commandName, "chdir", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(commandName, "Push-Location", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(commandName, "pushd", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string TryGetPathSuggestionCore(
+            string tokenText,
+            string currentDirectory,
+            bool directoriesOnly,
+            char defaultSeparator,
+            Func<string, AutoCaseDirEntry[]> getDirEntries)
+        {
+            if (string.IsNullOrEmpty(tokenText) || getDirEntries == null)
+            {
+                return null;
+            }
+
+            int pos = 0;
+            int len = tokenText.Length;
+            string currentDir;
+            char preferredSep = defaultSeparator;
+
+            int firstSepIdx = tokenText.IndexOfAny(new[] { '/', '\\' });
+            if (firstSepIdx >= 0)
+            {
+                preferredSep = tokenText[firstSepIdx];
+            }
+
+            if (tokenText[0] == '~' && len >= 2 && (tokenText[1] == '/' || tokenText[1] == '\\'))
+            {
+                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (string.IsNullOrEmpty(home))
+                {
+                    return null;
+                }
+                currentDir = home;
+                pos = 2;
+            }
+            else if (len >= 3 && char.IsLetter(tokenText[0]) && tokenText[1] == ':' &&
+                     (tokenText[2] == '\\' || tokenText[2] == '/'))
+            {
+                currentDir = tokenText.Substring(0, 3);
+                pos = 3;
+            }
+            else if (tokenText[0] == '/' && (len == 1 || tokenText[1] != '/'))
+            {
+                currentDir = "/";
+                pos = 1;
+            }
+            else if (tokenText[0] == '\\')
+            {
+                return null;
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(currentDirectory))
+                {
+                    return null;
+                }
+                currentDir = currentDirectory;
+            }
+
+            var prefixBuilder = new System.Text.StringBuilder(tokenText.Length + 32);
+            if (pos > 0)
+            {
+                prefixBuilder.Append(tokenText, 0, pos);
+            }
+
+            // Walk all intermediate segments before the last separator.
+            while (pos < len)
+            {
+                if (tokenText[pos] == '/' || tokenText[pos] == '\\')
+                {
+                    prefixBuilder.Append(tokenText[pos]);
+                    pos++;
+                    continue;
+                }
+
+                int segStart = pos;
+                while (pos < len && tokenText[pos] != '/' && tokenText[pos] != '\\')
+                {
+                    pos++;
+                }
+
+                int segLen = pos - segStart;
+                bool hasTrailingSeparator = pos < len;
+                string segment = tokenText.Substring(segStart, segLen);
+
+                if (!hasTrailingSeparator)
+                {
+                    // Final partial segment: find best completion match in currentDir.
+                    return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, segment, directoriesOnly, preferredSep, getDirEntries);
+                }
+
+                if (segment == ".")
+                {
+                    prefixBuilder.Append('.');
+                    continue;
+                }
+
+                if (segment == "..")
+                {
+                    try
+                    {
+                        var parent = Directory.GetParent(currentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                        if (parent == null)
+                        {
+                            return null;
+                        }
+                        currentDir = parent.FullName;
+                        prefixBuilder.Append("..");
+                    }
+                    catch
+                    {
+                        return null;
+                    }
+                    continue;
+                }
+
+                var entries = getDirEntries(currentDir);
+                if (entries == null || entries.Length == 0)
+                {
+                    return null;
+                }
+
+                string[] names = ExtractNames(entries);
+                string resolved = FindUniquePathSegmentMatch(names, segment);
+                if (resolved == null)
+                {
+                    return null;
+                }
+
+                prefixBuilder.Append(resolved);
+                currentDir = Path.Combine(currentDir, resolved);
+            }
+
+            // Token ended with a separator (e.g. `cd Documents/`): suggest the first child entry.
+            return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, string.Empty, directoriesOnly, preferredSep, getDirEntries);
+        }
+
+        private static string AppendBestPathSegmentSuggestion(
+            System.Text.StringBuilder prefixBuilder,
+            string currentDir,
+            string typedSegment,
+            bool directoriesOnly,
+            char dirSeparator,
+            Func<string, AutoCaseDirEntry[]> getDirEntries)
+        {
+            var entries = getDirEntries(currentDir);
+            if (entries == null || entries.Length == 0)
+            {
+                return null;
+            }
+
+            bool allowHidden = typedSegment.Length > 0 && typedSegment[0] == '.';
+            bool smartCase = HasUppercaseChar(typedSegment);
+
+            AutoCaseDirEntry? bestExactCase = null;
+            AutoCaseDirEntry? bestAnyCase = null;
+
+            int startIdx = typedSegment.Length > 0 ? LowerBoundEntries(entries, typedSegment) : 0;
+            for (int i = startIdx; i < entries.Length; i++)
+            {
+                var entry = entries[i];
+                if (typedSegment.Length > 0 && !entry.Name.StartsWith(typedSegment, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (!allowHidden && entry.Name[0] == '.')
+                {
+                    continue;
+                }
+
+                if (directoriesOnly && !entry.IsDirectory)
+                {
+                    continue;
+                }
+
+                // Skip names requiring quoting so accepting an unquoted suggestion never produces broken syntax.
+                if (entry.Name.IndexOfAny(s_autoCaseQuotingChars) >= 0)
+                {
+                    continue;
+                }
+
+                // Must add at least one character (either longer name or trailing dir separator).
+                int effectiveLen = entry.Name.Length + (entry.IsDirectory ? 1 : 0);
+                if (effectiveLen <= typedSegment.Length)
+                {
+                    continue;
+                }
+
+                if (smartCase && !MatchesSmartCasePrefix(entry.Name, typedSegment))
+                {
+                    continue;
+                }
+
+                if (entry.Name.StartsWith(typedSegment, StringComparison.Ordinal))
+                {
+                    bestExactCase = entry;
+                    break;
+                }
+
+                if (!bestAnyCase.HasValue)
+                {
+                    bestAnyCase = entry;
+                }
+            }
+
+            var chosen = bestExactCase ?? bestAnyCase;
+            if (!chosen.HasValue)
+            {
+                return null;
+            }
+
+            prefixBuilder.Append(chosen.Value.Name);
+            if (chosen.Value.IsDirectory)
+            {
+                prefixBuilder.Append(dirSeparator);
+            }
+
+            return prefixBuilder.ToString();
+        }
+
+        private static string[] ExtractNames(AutoCaseDirEntry[] entries)
+        {
+            var names = new string[entries.Length];
+            for (int i = 0; i < entries.Length; i++)
+            {
+                names[i] = entries[i].Name;
+            }
+            return names;
+        }
+
+        private static int LowerBoundEntries(AutoCaseDirEntry[] sorted, string value)
+        {
+            int lo = 0;
+            int hi = sorted.Length;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (StringComparer.OrdinalIgnoreCase.Compare(sorted[mid].Name, value) < 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            return lo;
         }
     }
 }

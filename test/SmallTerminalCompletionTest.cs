@@ -1800,5 +1800,201 @@ namespace Test
                 consoleField.SetValue(singleton, origConsole);
             }
         }
+
+        [Fact]
+        public void PredictionFallback_CommandsPreferExactCaseAndSkipNoise()
+        {
+            var validator = new CommandValidator(signalRender: null);
+            validator.SetSessionCommandsForTest(new[] { "Get-Acl", "Where-Object" });
+            validator.SetModuleCommandsForTest(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "Get-PSDrive",
+                    "Microsoft.PowerShell.Management\\Get-PSDrive",
+                },
+                "test-modules");
+            validator.SetPathCommandsForTest(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    "blueman-adapters",
+                    "blueman-manager",
+                    "git",
+                    "IPCONFIG",
+                    "IPCONFIG.EXE",
+                },
+                "test-path");
+
+            // Never-run commands suggest alphabetically first match.
+            Assert.Equal("blueman-adapters", validator.TryGetCommandSuggestion("blueman", null));
+            Assert.Equal("Get-PSDrive", validator.TryGetCommandSuggestion("get-psdr", null));
+            Assert.Equal("Where-Object", validator.TryGetCommandSuggestion("where-o", null));
+
+            // Exact-case lowercase `git` beats case-insensitive `Get-Acl` for `g`.
+            Assert.Equal("git", validator.TryGetCommandSuggestion("g", null));
+
+            // Already complete exact command with no longer match returns null.
+            Assert.Null(validator.TryGetCommandSuggestion("get-psdrive", null));
+
+            // Module-qualified commands are skipped unless user typed `\`.
+            Assert.Null(validator.TryGetCommandSuggestion("microsoft.powershell", null));
+            Assert.Equal(
+                "Microsoft.PowerShell.Management\\Get-PSDrive",
+                validator.TryGetCommandSuggestion("microsoft.powershell.management\\get-p", null));
+
+            // On Windows, ALL-CAPS System32 binaries normalize cleanly and skip `.exe`.
+            string ipSug = validator.TryGetCommandSuggestion("ipcon", null);
+            Assert.Equal(
+                System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Windows)
+                    ? "ipconfig"
+                    : "IPCONFIG",
+                ipSug);
+        }
+
+        [Fact]
+        public void PredictionFallback_PathsDirectoriesOnlyHiddenSmartCaseAndQuotingGuard()
+        {
+            var rootEntries = new[]
+            {
+                new PSConsoleReadLine.AutoCaseDirEntry(".config", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("alpha.txt", false),
+                new PSConsoleReadLine.AutoCaseDirEntry("Archive", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("Documents", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("Downloads", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("My Folder", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("README.md", false),
+                new PSConsoleReadLine.AutoCaseDirEntry("readme.txt", false),
+            };
+            Array.Sort(rootEntries, static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+            var docsEntries = new[]
+            {
+                new PSConsoleReadLine.AutoCaseDirEntry(".git", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("Programming", true),
+                new PSConsoleReadLine.AutoCaseDirEntry("Projects", true),
+            };
+            Array.Sort(docsEntries, static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+            PSConsoleReadLine.AutoCaseDirEntry[] FakeDir(string dir)
+            {
+                if (string.Equals(dir, "/home/user", StringComparison.Ordinal)) return rootEntries;
+                if (string.Equals(dir, System.IO.Path.Combine("/home/user", "Documents"), StringComparison.Ordinal)) return docsEntries;
+                return null;
+            }
+
+            // Directory suggestion appends separator and fixes prefix case.
+            Assert.Equal("Documents/", PSConsoleReadLine.TryGetPathSuggestionCore("do", "/home/user", directoriesOnly: false, '/', FakeDir));
+
+            // Trailing separator chains directly into child directory (skipping hidden `.git`).
+            Assert.Equal("Documents/Programming/", PSConsoleReadLine.TryGetPathSuggestionCore("documents/", "/home/user", directoriesOnly: true, '/', FakeDir));
+            Assert.Equal("Documents/Projects/", PSConsoleReadLine.TryGetPathSuggestionCore("documents/proj", "/home/user", directoriesOnly: true, '/', FakeDir));
+
+            // `cd` (directoriesOnly) skips `alpha.txt` and suggests `Archive/`.
+            Assert.Equal("Archive/", PSConsoleReadLine.TryGetPathSuggestionCore("a", "/home/user", directoriesOnly: true, '/', FakeDir));
+            Assert.Equal("alpha.txt", PSConsoleReadLine.TryGetPathSuggestionCore("a", "/home/user", directoriesOnly: false, '/', FakeDir));
+
+            // Hidden dotfiles are only suggested when user explicitly types `.`.
+            Assert.Equal(".config/", PSConsoleReadLine.TryGetPathSuggestionCore(".co", "/home/user", directoriesOnly: true, '/', FakeDir));
+
+            // Exact-case `readme.txt` beats `README.md` for `re`.
+            Assert.Equal("readme.txt", PSConsoleReadLine.TryGetPathSuggestionCore("re", "/home/user", directoriesOnly: false, '/', FakeDir));
+
+            // Smart-case explicit uppercase `DOC` does not match `Documents`.
+            Assert.Null(PSConsoleReadLine.TryGetPathSuggestionCore("DOC", "/home/user", directoriesOnly: false, '/', FakeDir));
+
+            // Names needing quotes (`My Folder`) are skipped for unquoted bare tokens.
+            Assert.Null(PSConsoleReadLine.TryGetPathSuggestionCore("my", "/home/user", directoriesOnly: false, '/', FakeDir));
+        }
+
+        [Fact]
+        public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 6));
+                PSConsoleReadLine.ClearHistory();
+
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "Where-Object" });
+                testValidator.SetModuleCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Get-PSDrive", "Get-ChildItem" },
+                    "test-modules");
+                testValidator.SetPathCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "blueman-adapters", "blueman-manager" },
+                    "test-path");
+                validatorField.SetValue(singleton, testValidator);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+                // 1. Never-run native command: `blueman` + RightArrow -> `blueman-adapters`.
+                var seq1 = new List<ConsoleKeyInfo>();
+                seq1.AddRange(KeysFor("blueman"));
+                seq1.Add(right);
+                seq1.Add(enter);
+                Assert.Equal("blueman-adapters", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq1.ToArray()));
+
+                // 2. Never-run PowerShell cmdlet: `get-psdr` + RightArrow -> `Get-PSDrive`.
+                var seq2 = new List<ConsoleKeyInfo>();
+                seq2.AddRange(KeysFor("get-psdr"));
+                seq2.Add(right);
+                seq2.Add(enter);
+                Assert.Equal("Get-PSDrive", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq2.ToArray()));
+
+                // 3. Pipeline second command: `get-childitem | where-o` + RightArrow -> `Get-ChildItem | Where-Object`.
+                var seq3 = new List<ConsoleKeyInfo>();
+                seq3.AddRange(KeysFor("get-childitem | where-o"));
+                seq3.Add(right);
+                seq3.Add(enter);
+                Assert.Equal("Get-ChildItem | Where-Object", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq3.ToArray()));
+
+                // 4. History always takes priority over completion fallback.
+                PSConsoleReadLine.AddToHistory("blueman-manager --tray");
+                var seq4 = new List<ConsoleKeyInfo>();
+                seq4.AddRange(KeysFor("blueman"));
+                seq4.Add(right);
+                seq4.Add(enter);
+                Assert.Equal("blueman-manager --tray", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq4.ToArray()));
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
     }
 }

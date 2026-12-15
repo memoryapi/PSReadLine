@@ -1213,6 +1213,45 @@ namespace Microsoft.PowerShell
             return changed ? new string(agreed) : null;
         }
 
+        /// <summary>
+        /// Finds a Fish-style fallback command suggestion strictly longer than
+        /// <paramref name="typedPrefix"/> across session, PSModulePath, and PATH indexes.
+        /// Prefers exact-case prefix matches over case-insensitive matches, and skips noisy
+        /// module-qualified or Windows extension variants unless explicitly typed.
+        /// </summary>
+        internal string TryGetCommandSuggestion(string typedPrefix, EngineIntrinsics engineIntrinsics)
+        {
+            if (string.IsNullOrEmpty(typedPrefix) || IsFileSystemPathCommand(typedPrefix))
+            {
+                return null;
+            }
+
+            EnsureSessionCommandIndex(engineIntrinsics);
+            EnsurePathIndexUpToDate();
+            EnsureModuleIndexUpToDate();
+
+            bool allowModuleQualified = typedPrefix.IndexOf('\\') >= 0;
+            bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            bool skipWindowsPathExt = isWindows && typedPrefix.IndexOf('.') < 0;
+
+            string bestExactCase = null;
+            string bestAnyCase = null;
+
+            _sessionCommandIndex?.AccumulatePrefixSuggestion(
+                typedPrefix, allowModuleQualified, skipPathExtensions: false, normalizeAllCaps: false,
+                ref bestExactCase, ref bestAnyCase);
+
+            _moduleCommandIndex?.AccumulatePrefixSuggestion(
+                typedPrefix, allowModuleQualified, skipPathExtensions: false, normalizeAllCaps: false,
+                ref bestExactCase, ref bestAnyCase);
+
+            _pathCommandIndex?.AccumulatePrefixSuggestion(
+                typedPrefix, allowModuleQualified: true, skipPathExtensions: skipWindowsPathExt, normalizeAllCaps: isWindows,
+                ref bestExactCase, ref bestAnyCase);
+
+            return bestExactCase ?? bestAnyCase;
+        }
+
         private static void SetBoundedCacheEntry(
             Dictionary<string, CacheEntry> cache,
             int maxEntries,
@@ -1382,6 +1421,94 @@ namespace Microsoft.PowerShell
                     return;
                 }
             }
+        }
+
+        internal void AccumulatePrefixSuggestion(
+            string typedPrefix,
+            bool allowModuleQualified,
+            bool skipPathExtensions,
+            bool normalizeAllCaps,
+            ref string bestExactCase,
+            ref string bestAnyCase)
+        {
+            if (_sortedNames.Length == 0 || string.IsNullOrEmpty(typedPrefix))
+            {
+                return;
+            }
+
+            int len = typedPrefix.Length;
+            int idx = LowerBound(_sortedNames, typedPrefix);
+            while (idx < _sortedNames.Length)
+            {
+                string raw = _sortedNames[idx++];
+                if (!raw.StartsWith(typedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                if (raw.Length <= len)
+                {
+                    continue;
+                }
+
+                if (!allowModuleQualified && raw.IndexOf('\\') >= 0)
+                {
+                    continue;
+                }
+
+                if (skipPathExtensions && HasCommonWindowsExecutableExtension(raw))
+                {
+                    continue;
+                }
+
+                string candidate = normalizeAllCaps && IsAllAsciiUppercase(raw)
+                    ? raw.ToLowerInvariant()
+                    : raw;
+
+                if (candidate.StartsWith(typedPrefix, StringComparison.Ordinal))
+                {
+                    if (bestExactCase == null || StringComparer.OrdinalIgnoreCase.Compare(candidate, bestExactCase) < 0)
+                    {
+                        bestExactCase = candidate;
+                    }
+                    // Since _sortedNames is sorted OrdinalIgnoreCase, no later candidate in this
+                    // index can beat the first exact-case match we found here.
+                    break;
+                }
+
+                if (bestAnyCase == null || StringComparer.OrdinalIgnoreCase.Compare(candidate, bestAnyCase) < 0)
+                {
+                    bestAnyCase = candidate;
+                }
+            }
+        }
+
+        private static bool HasCommonWindowsExecutableExtension(string name)
+        {
+            return name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".com", StringComparison.OrdinalIgnoreCase)
+                || name.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsAllAsciiUppercase(string s)
+        {
+            bool hasLetter = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c >= 'a' && c <= 'z')
+                {
+                    return false;
+                }
+                if (c >= 'A' && c <= 'Z')
+                {
+                    hasLetter = true;
+                }
+            }
+
+            return hasLetter;
         }
 
         internal static int LowerBound(string[] sorted, string value)

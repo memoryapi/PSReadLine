@@ -1260,6 +1260,7 @@ namespace Microsoft.PowerShell
             private string _lastInputText;
             private int _renderedLength;
             private bool _alreadyAccepted;
+            private bool _isFallbackSuggestion;
 
             internal string SuggestionText => _suggestionText;
 
@@ -1278,6 +1279,7 @@ namespace Microsoft.PowerShell
 
                     string currentSugText = null;
                     bool needToRefresh = _suggestionText == null
+                        || _isFallbackSuggestion
                         || _suggestionText.Length <= userInput.Length
                         || _lastInputText.Length > userInput.Length
                         || !_suggestionText.StartsWith(userInput, _singleton._options.HistoryStringComparison);
@@ -1286,7 +1288,7 @@ namespace Microsoft.PowerShell
                     // The current suggestion was from history and it still applies to the new input. However, the plugin is in use,
                     // so we may need to force refreshing in case the plugin gives more relevant suggestion for the new input. This
                     // is because we favor plugin over history in the inline view.
-                    if (!needToRefresh && _predictorId == Guid.Empty && UsePlugin)
+                    if (!needToRefresh && _predictorId == Guid.Empty && !_isFallbackSuggestion && UsePlugin)
                     {
                         // We generally want to force refreshing in this case, with only one exception -- the user accepted the next
                         // word from the current history suggestion. That means the user is interested in the current suggestion and
@@ -1301,6 +1303,7 @@ namespace Microsoft.PowerShell
                     if (needToRefresh)
                     {
                         _alreadyAccepted = false;
+                        _isFallbackSuggestion = false;
                         _suggestionText = null;
                         _lastInputText = userInput;
 
@@ -1314,6 +1317,12 @@ namespace Microsoft.PowerShell
                             _suggestionText = currentSugText ?? GetOneHistorySuggestion(userInput);
                             _predictorId = Guid.Empty;
                             _predictorSession = null;
+                        }
+
+                        if (_suggestionText == null)
+                        {
+                            _suggestionText = _singleton.TryGetFallbackInlineSuggestion(userInput);
+                            _isFallbackSuggestion = _suggestionText != null;
                         }
                     }
                 }
@@ -1344,6 +1353,7 @@ namespace Microsoft.PowerShell
                                 _predictorId = item.Id;
                                 _predictorSession = item.Session;
                                 _suggestionText = sug.SuggestionText;
+                                _isFallbackSuggestion = false;
 
                                 if (_predictorSession.HasValue)
                                 {
@@ -1495,6 +1505,7 @@ namespace Microsoft.PowerShell
                 _predictorId = Guid.Empty;
                 _predictorSession = null;
                 _alreadyAccepted = false;
+                _isFallbackSuggestion = false;
                 _renderedLength = 0;
             }
 
