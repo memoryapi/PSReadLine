@@ -2064,6 +2064,33 @@ namespace Test
                 // Native command (`bash --`) is untouched by PowerShell parameter casing.
                 Assert.Equal("bash --", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
                     KeysFor("bash --\r").ToArray()));
+
+                // Command-name argument commands (`help`, `Get-Help`, `Get-Command`):
+                // typing `help get-childitem` manually keeps canonical casing instead of dropping to lowercase,
+                // and `help get-psdr` + RightArrow predicts and accepts `Get-PSDrive`.
+                testValidator.SetSessionCommandsForTest(new[] { "Get-ChildItem", "Get-Help", "Get-Command", "help" });
+                testValidator.SetModuleCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Get-PSDrive" },
+                    "test-modules");
+                singleton.SetCommandParametersForTest("Get-Help", new[] { "Name", "Full", "Detailed", "Examples", "Online" });
+                singleton.SetCommandParametersForTest("Get-Command", new[] { "Name", "Module", "All" });
+                PSConsoleReadLine.ClearHistory();
+
+                Assert.Equal("help Get-ChildItem", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("help get-childitem\r").ToArray()));
+
+                var seqHelpSug = new List<ConsoleKeyInfo>();
+                seqHelpSug.AddRange(KeysFor("help get-psdr"));
+                seqHelpSug.Add(right);
+                seqHelpSug.Add(enter);
+                Assert.Equal("help Get-PSDrive", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seqHelpSug.ToArray()));
+
+                Assert.Equal("Get-Help -Full Get-ChildItem", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("get-help -full get-childitem\r").ToArray()));
+
+                // Non-command parameter value (`Get-Command -Module ...`) is NOT rewritten.
+                Assert.Equal("Get-Command -Module get-childitem", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("get-command -module get-childitem\r").ToArray()));
             }
             finally
             {

@@ -207,6 +207,14 @@ namespace Microsoft.PowerShell
                         continue;
                     }
 
+                    if (IsCommandNameArgumentPosition(cmdAst, i) &&
+                        !CommandValidator.IsFileSystemPathCommand(tokenText))
+                    {
+                        string casedCmdArg = _commandValidator?.TryGetVisualCommandCasing(tokenText, _engineIntrinsics);
+                        ApplyVisualCasingSpan(text, start, casedCmdArg, ref displayChars);
+                        continue;
+                    }
+
                     if (!resolvedCwd)
                     {
                         currentDirectory = GetLocalFileSystemDirectoryForAutoCase();
@@ -322,33 +330,58 @@ namespace Microsoft.PowerShell
                     break;
                 }
 
-                // 2. PowerShell cmdlet/function parameter name (`-recurse ` or `-recurse:`).
+                // 2. PowerShell cmdlet/function parameter name (`-recurse ` or `-recurse:`)
+                // or command-name argument (`help get-childitem ` / `Get-Command get-psdrive `).
                 string cmdName = cmdAst.GetCommandName();
                 for (int i = 1; i < elements.Count; i++)
                 {
-                    if (elements[i] is not CommandParameterAst paramAst ||
-                        paramAst.Argument != null ||
-                        string.IsNullOrEmpty(paramAst.ParameterName))
+                    if (elements[i] is CommandParameterAst paramAst)
                     {
-                        continue;
+                        if (paramAst.Argument != null || string.IsNullOrEmpty(paramAst.ParameterName))
+                        {
+                            continue;
+                        }
+
+                        int nameStart = paramAst.Extent.StartOffset + 1;
+                        int nameLen = paramAst.ParameterName.Length;
+                        if (nameStart + nameLen != _current || nameStart < 1 || nameStart + nameLen > text.Length)
+                        {
+                            continue;
+                        }
+
+                        var cmdParams = GetCachedCommandParameters(cmdName);
+                        if (TryGetCanonicalParameterNameCore(cmdParams, paramAst.ParameterName, out string resolvedParam))
+                        {
+                            tokenStart = nameStart;
+                            tokenLen = nameLen;
+                            canonicalName = resolvedParam;
+                        }
+
+                        break;
                     }
 
-                    int nameStart = paramAst.Extent.StartOffset + 1;
-                    int nameLen = paramAst.ParameterName.Length;
-                    if (nameStart + nameLen != _current || nameStart < 1 || nameStart + nameLen > text.Length)
+                    if (keyChar != ':' &&
+                        _commandValidator != null &&
+                        elements[i] is StringConstantExpressionAst argAst &&
+                        argAst.StringConstantType == StringConstantType.BareWord &&
+                        argAst.Extent.EndOffset == _current &&
+                        IsCommandNameArgumentPosition(cmdAst, i))
                     {
-                        continue;
-                    }
+                        int start = argAst.Extent.StartOffset;
+                        int len = argAst.Extent.EndOffset - start;
+                        if (start >= 0 && len > 0 && start + len <= text.Length)
+                        {
+                            string typed = text.Substring(start, len);
+                            if (_commandValidator.TryGetCanonicalCommandName(typed, _engineIntrinsics, out string resolvedCmdArg))
+                            {
+                                tokenStart = start;
+                                tokenLen = len;
+                                canonicalName = resolvedCmdArg;
+                            }
+                        }
 
-                    var cmdParams = GetCachedCommandParameters(cmdName);
-                    if (TryGetCanonicalParameterNameCore(cmdParams, paramAst.ParameterName, out string resolvedParam))
-                    {
-                        tokenStart = nameStart;
-                        tokenLen = nameLen;
-                        canonicalName = resolvedParam;
+                        break;
                     }
-
-                    break;
                 }
 
                 if (canonicalName != null)
@@ -434,29 +467,50 @@ namespace Microsoft.PowerShell
                 bool resolvedParams = false;
                 for (int i = 1; i < elements.Count; i++)
                 {
-                    if (elements[i] is not CommandParameterAst paramAst ||
-                        string.IsNullOrEmpty(paramAst.ParameterName))
+                    if (elements[i] is CommandParameterAst paramAst)
                     {
+                        if (string.IsNullOrEmpty(paramAst.ParameterName))
+                        {
+                            continue;
+                        }
+
+                        int nameStart = paramAst.Extent.StartOffset + 1;
+                        int nameLen = paramAst.ParameterName.Length;
+                        if (nameStart < 1 || nameStart + nameLen > text.Length)
+                        {
+                            continue;
+                        }
+
+                        if (!resolvedParams)
+                        {
+                            cmdParams = GetCachedCommandParameters(cmdName);
+                            resolvedParams = true;
+                        }
+
+                        if (TryGetCanonicalParameterNameCore(cmdParams, paramAst.ParameterName, out string resolvedParam))
+                        {
+                            edits ??= new List<(int, int, string)>();
+                            edits.Add((nameStart, nameLen, resolvedParam));
+                        }
                         continue;
                     }
 
-                    int nameStart = paramAst.Extent.StartOffset + 1;
-                    int nameLen = paramAst.ParameterName.Length;
-                    if (nameStart < 1 || nameStart + nameLen > text.Length)
+                    if (_commandValidator != null &&
+                        elements[i] is StringConstantExpressionAst argAst &&
+                        argAst.StringConstantType == StringConstantType.BareWord &&
+                        IsCommandNameArgumentPosition(cmdAst, i))
                     {
-                        continue;
-                    }
-
-                    if (!resolvedParams)
-                    {
-                        cmdParams = GetCachedCommandParameters(cmdName);
-                        resolvedParams = true;
-                    }
-
-                    if (TryGetCanonicalParameterNameCore(cmdParams, paramAst.ParameterName, out string resolvedParam))
-                    {
-                        edits ??= new List<(int, int, string)>();
-                        edits.Add((nameStart, nameLen, resolvedParam));
+                        int start = argAst.Extent.StartOffset;
+                        int len = argAst.Extent.EndOffset - start;
+                        if (start >= 0 && len > 0 && start + len <= text.Length)
+                        {
+                            string typed = text.Substring(start, len);
+                            if (_commandValidator.TryGetCanonicalCommandName(typed, _engineIntrinsics, out string resolvedCmdArg))
+                            {
+                                edits ??= new List<(int, int, string)>();
+                                edits.Add((start, len, resolvedCmdArg));
+                            }
+                        }
                     }
                 }
             }
@@ -1054,6 +1108,24 @@ namespace Microsoft.PowerShell
                         return false;
                     }
 
+                    // Command-name arguments (`help get-psdr`, `Get-Command get-ch`) suggest from command index.
+                    if (isBareWord &&
+                        IsCommandNameArgumentPosition(cmdAst, i) &&
+                        !CommandValidator.IsFileSystemPathCommand(unquotedToken))
+                    {
+                        string cmdArgSug = _commandValidator?.TryGetCommandSuggestion(unquotedToken, _engineIntrinsics);
+                        if (!string.IsNullOrEmpty(cmdArgSug) &&
+                            cmdArgSug.Length > unquotedToken.Length &&
+                            cmdArgSug.StartsWith(unquotedToken, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string full = userInput.Substring(0, argStart) + cmdArgSug;
+                            result = new FallbackInlineSuggestion(full, full, argStart, needsQuoting: false, escapeBrackets: false);
+                            return true;
+                        }
+
+                        return false;
+                    }
+
                     string cwd = GetLocalFileSystemDirectoryForAutoCase();
                     if (string.IsNullOrEmpty(cwd))
                     {
@@ -1525,6 +1597,56 @@ namespace Microsoft.PowerShell
             }
 
             return bestExactCase ?? bestAnyCase;
+        }
+
+        private static bool IsCommandNameArgumentPosition(CommandAst cmdAst, int elementIndex)
+        {
+            if (cmdAst == null || elementIndex < 1)
+            {
+                return false;
+            }
+
+            string cmdName = cmdAst.GetCommandName();
+            if (string.IsNullOrEmpty(cmdName))
+            {
+                return false;
+            }
+
+            bool takesCommandArg =
+                string.Equals(cmdName, "help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cmdName, "Get-Help", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cmdName, "Get-Command", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(cmdName, "gcm", StringComparison.OrdinalIgnoreCase) ||
+                (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                 string.Equals(cmdName, "man", StringComparison.OrdinalIgnoreCase));
+
+            if (!takesCommandArg)
+            {
+                return false;
+            }
+
+            if (elementIndex == 1)
+            {
+                return true;
+            }
+
+            // Also allow after `-Name` or switch flags (`Get-Help -Full get-childitem`),
+            // while skipping values of non-command parameters like `-Module` or `-Category`.
+            if (cmdAst.CommandElements[elementIndex - 1] is CommandParameterAst prevParam &&
+                prevParam.Argument == null)
+            {
+                string p = prevParam.ParameterName;
+                return string.Equals(p, "Name", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Full", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Detailed", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Examples", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Online", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "ShowWindow", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "Syntax", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p, "All", StringComparison.OrdinalIgnoreCase);
+            }
+
+            return false;
         }
 
         private static bool IsDirectoryOnlyCommand(string commandName)
