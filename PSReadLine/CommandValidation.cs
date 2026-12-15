@@ -50,15 +50,21 @@ namespace Microsoft.PowerShell
 
         private readonly object _pathSync = new object();
         private volatile HashSet<string> _pathCommands;
+        private volatile CanonicalCommandIndex _pathCommandIndex;
         private volatile string _indexedPathKey;
         private bool _pathScanInProgress;
         private int _pathIndexUpdated;
 
         private readonly object _moduleSync = new object();
         private volatile HashSet<string> _moduleCommands;
+        private volatile CanonicalCommandIndex _moduleCommandIndex;
         private volatile string _indexedModulePathKey;
         private bool _moduleScanInProgress;
         private int _moduleIndexUpdated;
+
+        private CanonicalCommandIndex _sessionCommandIndex;
+        private long _sessionCommandIndexExpiresAtTicks;
+        private static readonly TimeSpan SessionCommandIndexTtl = TimeSpan.FromSeconds(15);
 
         private const long MaxPsm1AstScanBytes = 256 * 1024;
 
@@ -166,6 +172,7 @@ namespace Microsoft.PowerShell
                 {
                     var scanned = ScanPathDirectories(currentPath, currentPathExt);
                     _pathCommands = scanned;
+                    _pathCommandIndex = CanonicalCommandIndex.Create(scanned);
                     _indexedPathKey = key;
                     Interlocked.Exchange(ref _pathIndexUpdated, 1);
                     _signalRender?.Invoke();
@@ -277,6 +284,7 @@ namespace Microsoft.PowerShell
                 {
                     var scanned = ScanPSModulePathManifests(currentModulePath);
                     _moduleCommands = scanned;
+                    _moduleCommandIndex = CanonicalCommandIndex.Create(scanned);
                     _indexedModulePathKey = currentModulePath;
                     Interlocked.Exchange(ref _moduleIndexUpdated, 1);
                     _signalRender?.Invoke();
@@ -984,7 +992,7 @@ namespace Microsoft.PowerShell
             return false;
         }
 
-        private static string TryGetCurrentFileSystemDirectory(EngineIntrinsics engineIntrinsics)
+        internal static string TryGetCurrentFileSystemDirectory(EngineIntrinsics engineIntrinsics)
         {
             try
             {
@@ -1042,7 +1050,167 @@ namespace Microsoft.PowerShell
         internal void SetPathCommandsForTest(HashSet<string> pathCommands, string pathKey)
         {
             _pathCommands = pathCommands;
+            _pathCommandIndex = pathCommands != null ? CanonicalCommandIndex.Create(pathCommands) : null;
             _indexedPathKey = pathKey;
+        }
+
+        internal void SetModuleCommandsForTest(HashSet<string> moduleCommands, string modulePathKey)
+        {
+            _moduleCommands = moduleCommands;
+            _moduleCommandIndex = moduleCommands != null ? CanonicalCommandIndex.Create(moduleCommands) : null;
+            _indexedModulePathKey = modulePathKey;
+        }
+
+        internal void SetSessionCommandsForTest(IEnumerable<string> sessionCommands)
+        {
+            _sessionCommandIndex = sessionCommands != null ? CanonicalCommandIndex.Create(sessionCommands) : null;
+            _sessionCommandIndexExpiresAtTicks = _clockTicks() + SessionCommandIndexTtl.Ticks;
+        }
+
+        internal void EnsureSessionCommandIndex(EngineIntrinsics engineIntrinsics)
+        {
+            if (engineIntrinsics == null)
+            {
+                return;
+            }
+
+            long now = _clockTicks();
+            if (_sessionCommandIndex != null && now < _sessionCommandIndexExpiresAtTicks)
+            {
+                return;
+            }
+
+            try
+            {
+                var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var cmd in engineIntrinsics.InvokeCommand.GetCommands("*", InMemoryCommandTypes, nameIsPattern: true))
+                {
+                    if (!string.IsNullOrEmpty(cmd?.Name))
+                    {
+                        names.Add(cmd.Name);
+                    }
+                }
+
+                _sessionCommandIndex = CanonicalCommandIndex.Create(names);
+                _sessionCommandIndexExpiresAtTicks = now + SessionCommandIndexTtl.Ticks;
+            }
+            catch
+            {
+                // Never fail prompt/render if runspace command enumeration is unavailable.
+            }
+        }
+
+        /// <summary>
+        /// Resolves the canonical PowerShell casing for an exact command name (session cmdlets,
+        /// functions, aliases, and PSModulePath manifest exports). Native PATH executables are
+        /// excluded so Windows System32 ALL-CAPS filenames (e.g. ARP.EXE) are never promoted.
+        /// </summary>
+        internal bool TryGetCanonicalCommandName(
+            string typedCommand,
+            EngineIntrinsics engineIntrinsics,
+            out string canonicalName)
+        {
+            canonicalName = null;
+            if (string.IsNullOrEmpty(typedCommand) || IsFileSystemPathCommand(typedCommand))
+            {
+                return false;
+            }
+
+            EnsureSessionCommandIndex(engineIntrinsics);
+            EnsurePathIndexUpToDate();
+            EnsureModuleIndexUpToDate();
+
+            string candidate = null;
+            var sessionIdx = _sessionCommandIndex;
+            if (sessionIdx != null && sessionIdx.TryGetExact(typedCommand, out string sessionName))
+            {
+                candidate = sessionName;
+            }
+            else
+            {
+                var moduleIdx = _moduleCommandIndex;
+                if (moduleIdx != null && moduleIdx.TryGetExact(typedCommand, out string moduleName))
+                {
+                    candidate = moduleName;
+                }
+            }
+
+            if (candidate == null ||
+                candidate.Length != typedCommand.Length ||
+                string.Equals(typedCommand, candidate, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            // On Unix, if an exact-case PATH executable exists matching what the user typed,
+            // never rewrite it to a differently-cased PowerShell command.
+            var pathIdx = _pathCommandIndex;
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                pathIdx != null &&
+                pathIdx.TryGetExact(typedCommand, out string pathName) &&
+                string.Equals(pathName, typedCommand, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            canonicalName = candidate;
+            return true;
+        }
+
+        /// <summary>
+        /// Computes the render-only visual casing for a command prefix using the case-sensitive
+        /// longest common prefix (LCP) across all matching PowerShell session/module commands,
+        /// while treating PATH executables as lowercase conflict blockers so prefixes like "g"
+        /// (matching both "git" and "Get-*") or "arp" stay lowercase without flicker.
+        /// </summary>
+        internal string TryGetVisualCommandCasing(string typedPrefix, EngineIntrinsics engineIntrinsics)
+        {
+            if (string.IsNullOrEmpty(typedPrefix) || IsFileSystemPathCommand(typedPrefix))
+            {
+                return null;
+            }
+
+            EnsureSessionCommandIndex(engineIntrinsics);
+            EnsurePathIndexUpToDate();
+            EnsureModuleIndexUpToDate();
+
+            int len = typedPrefix.Length;
+            char[] agreed = new char[len];
+            bool[] conflicted = new bool[len];
+            bool anyMatch = false;
+            bool hasExactCaseMatch = false;
+
+            var sessionIdx = _sessionCommandIndex;
+            sessionIdx?.AccumulatePrefixCasing(typedPrefix, agreed, conflicted, ref anyMatch, ref hasExactCaseMatch, forceLowercaseBlocker: false);
+
+            var moduleIdx = _moduleCommandIndex;
+            moduleIdx?.AccumulatePrefixCasing(typedPrefix, agreed, conflicted, ref anyMatch, ref hasExactCaseMatch, forceLowercaseBlocker: false);
+
+            // Treat PATH binaries as lowercase blockers on Windows (to avoid System32 ALL-CAPS
+            // names like ARP.EXE promoting case) and exact-case blockers on Unix.
+            var pathIdx = _pathCommandIndex;
+            bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
+            pathIdx?.AccumulatePrefixCasing(typedPrefix, agreed, conflicted, ref anyMatch, ref hasExactCaseMatch, forceLowercaseBlocker: isWindows);
+
+            if (!anyMatch || hasExactCaseMatch)
+            {
+                return null;
+            }
+
+            bool changed = false;
+            for (int i = 0; i < len; i++)
+            {
+                if (conflicted[i])
+                {
+                    agreed[i] = typedPrefix[i];
+                }
+                else if (agreed[i] != typedPrefix[i])
+                {
+                    changed = true;
+                }
+            }
+
+            return changed ? new string(agreed) : null;
         }
 
         private static void SetBoundedCacheEntry(
@@ -1099,6 +1267,141 @@ namespace Microsoft.PowerShell
             {
                 cache.Remove(oldest[i]);
             }
+        }
+    }
+
+    /// <summary>
+    /// Immutable case-insensitive lookup table preserving canonical command casing with
+    /// O(1) exact lookup and O(log N) sorted prefix range scanning.
+    /// </summary>
+    internal sealed class CanonicalCommandIndex
+    {
+        private readonly Dictionary<string, string> _exactMap;
+        private readonly string[] _sortedNames;
+
+        private CanonicalCommandIndex(Dictionary<string, string> exactMap, string[] sortedNames)
+        {
+            _exactMap = exactMap;
+            _sortedNames = sortedNames;
+        }
+
+        internal static CanonicalCommandIndex Create(IEnumerable<string> names)
+        {
+            var exactMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (names != null)
+            {
+                foreach (var name in names)
+                {
+                    if (!string.IsNullOrEmpty(name) && !exactMap.ContainsKey(name))
+                    {
+                        exactMap[name] = name;
+                    }
+                }
+            }
+
+            var sorted = new string[exactMap.Count];
+            exactMap.Keys.CopyTo(sorted, 0);
+            Array.Sort(sorted, StringComparer.OrdinalIgnoreCase);
+            return new CanonicalCommandIndex(exactMap, sorted);
+        }
+
+        internal bool TryGetExact(string name, out string canonical)
+        {
+            return _exactMap.TryGetValue(name, out canonical);
+        }
+
+        internal void AccumulatePrefixCasing(
+            string typedPrefix,
+            char[] agreed,
+            bool[] conflicted,
+            ref bool anyMatch,
+            ref bool hasExactCaseMatch,
+            bool forceLowercaseBlocker)
+        {
+            if (hasExactCaseMatch || _sortedNames.Length == 0 || string.IsNullOrEmpty(typedPrefix))
+            {
+                return;
+            }
+
+            int len = typedPrefix.Length;
+            int idx = LowerBound(_sortedNames, typedPrefix);
+            while (idx < _sortedNames.Length)
+            {
+                string candidate = _sortedNames[idx++];
+                if (!candidate.StartsWith(typedPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                // Exact-length exact-case match means the user already typed a valid exact command.
+                if (candidate.Length == len)
+                {
+                    bool exactMatch = true;
+                    for (int i = 0; i < len; i++)
+                    {
+                        char c = forceLowercaseBlocker ? char.ToLowerInvariant(candidate[i]) : candidate[i];
+                        if (c != typedPrefix[i])
+                        {
+                            exactMatch = false;
+                            break;
+                        }
+                    }
+
+                    if (exactMatch)
+                    {
+                        hasExactCaseMatch = true;
+                        return;
+                    }
+                }
+
+                bool allConflicted = true;
+                for (int i = 0; i < len; i++)
+                {
+                    char c = forceLowercaseBlocker ? char.ToLowerInvariant(candidate[i]) : candidate[i];
+                    if (!anyMatch)
+                    {
+                        agreed[i] = c;
+                        allConflicted = false;
+                    }
+                    else if (!conflicted[i])
+                    {
+                        if (agreed[i] != c)
+                        {
+                            conflicted[i] = true;
+                        }
+                        else
+                        {
+                            allConflicted = false;
+                        }
+                    }
+                }
+
+                anyMatch = true;
+                if (allConflicted)
+                {
+                    return;
+                }
+            }
+        }
+
+        internal static int LowerBound(string[] sorted, string value)
+        {
+            int lo = 0;
+            int hi = sorted.Length;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (StringComparer.OrdinalIgnoreCase.Compare(sorted[mid], value) < 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            return lo;
         }
     }
 }

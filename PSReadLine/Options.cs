@@ -58,6 +58,10 @@ namespace Microsoft.PowerShell
             {
                 Options.AutoPair = options.AutoPair;
             }
+            if (options._autoCaseCorrection.HasValue)
+            {
+                Options.AutoCaseCorrection = options.AutoCaseCorrection;
+            }
             if (options._addToHistoryHandlerSpecified)
             {
                 Options.AddToHistoryHandler = options.AddToHistoryHandler;

@@ -114,8 +114,20 @@ namespace Microsoft.PowerShell
 
                 using var _ = prediction.DisableScoped();
 
-                _singleton._current = _singleton._buffer.Length;
-                Insert(inlineView.SuggestionText.Substring(_singleton._current));
+                string suggestion = inlineView.SuggestionText;
+                string currentText = _singleton._buffer.ToString();
+                if (_singleton.Options.AutoCaseCorrection &&
+                    suggestion.Length > currentText.Length &&
+                    suggestion.StartsWith(currentText, StringComparison.OrdinalIgnoreCase) &&
+                    !suggestion.StartsWith(currentText, StringComparison.Ordinal))
+                {
+                    Replace(0, currentText.Length, suggestion);
+                }
+                else
+                {
+                    _singleton._current = _singleton._buffer.Length;
+                    Insert(suggestion.Substring(_singleton._current));
+                }
             }
         }
 
@@ -154,8 +166,21 @@ namespace Microsoft.PowerShell
 
                 inlineView.OnSuggestionAccepted();
 
-                _singleton._current = start;
-                Insert(inlineView.SuggestionText.Substring(start, index - start));
+                string suggestion = inlineView.SuggestionText;
+                string currentText = _singleton._buffer.ToString();
+                if (_singleton.Options.AutoCaseCorrection &&
+                    start > 0 &&
+                    suggestion.Length >= index &&
+                    suggestion.StartsWith(currentText, StringComparison.OrdinalIgnoreCase) &&
+                    !suggestion.StartsWith(currentText, StringComparison.Ordinal))
+                {
+                    Replace(0, start, suggestion.Substring(0, index));
+                }
+                else
+                {
+                    _singleton._current = start;
+                    Insert(suggestion.Substring(start, index - start));
+                }
             }
         }
 

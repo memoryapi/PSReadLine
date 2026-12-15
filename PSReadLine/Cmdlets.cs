@@ -130,6 +130,7 @@ namespace Microsoft.PowerShell
         public const bool DefaultEnableBracketedPaste = true;
         public const bool DefaultAutoIndent = true;
         public const bool DefaultAutoPair = true;
+        public const bool DefaultAutoCaseCorrection = true;
 
         /// <summary>
         /// When displaying possible completions, either display
@@ -221,6 +222,9 @@ namespace Microsoft.PowerShell
                 : false;
             AutoPair = AppDomain.CurrentDomain.FriendlyName is not "testhost"
                 ? DefaultAutoPair
+                : false;
+            AutoCaseCorrection = AppDomain.CurrentDomain.FriendlyName is not "testhost"
+                ? DefaultAutoCaseCorrection
                 : false;
             ShowToolTips = DefaultShowToolTips;
             DingDuration = DefaultDingDuration;
@@ -366,6 +370,7 @@ namespace Microsoft.PowerShell
         public bool EnableBracketedPaste { get; set; }
         public bool AutoIndent { get; set; }
         public bool AutoPair { get; set; }
+        public bool AutoCaseCorrection { get; set; }
         public bool ShowToolTips { get; set; }
         public int DingTone { get; set; }
         public int CompletionQueryItems { get; set; }
@@ -778,6 +783,14 @@ namespace Microsoft.PowerShell
             set => _autoPair = value;
         }
         internal SwitchParameter? _autoPair;
+
+        [Parameter]
+        public SwitchParameter AutoCaseCorrection
+        {
+            get => _autoCaseCorrection.GetValueOrDefault();
+            set => _autoCaseCorrection = value;
+        }
+        internal SwitchParameter? _autoCaseCorrection;
 
         [Parameter]
         [ValidateRange(1, int.MaxValue)]

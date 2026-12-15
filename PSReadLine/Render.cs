@@ -451,6 +451,7 @@ namespace Microsoft.PowerShell
         {
             var text = ParseInput();
             _prediction.QueryForSuggestion(text);
+            string displayText = GetDisplayTextWithAutoCase(text);
 
             string color = defaultColor;
             string activeColor = string.Empty;
@@ -625,7 +626,7 @@ namespace Microsoft.PowerShell
                     }
                 }
 
-                var charToRender = text[i];
+                var charToRender = displayText[i];
                 var toEmphasize = i >= _emphasisStart && i < (_emphasisStart + _emphasisLength);
 
                 RenderOneChar(charToRender, toEmphasize);

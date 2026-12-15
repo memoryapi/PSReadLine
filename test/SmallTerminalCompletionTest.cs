@@ -1629,5 +1629,176 @@ namespace Test
             PSConsoleReadLine.AppendPastedKey(win, PSKeyInfo.From('b'), ref lastWasCR, isUnix: false);
             Assert.Equal("ab", win.ToString());
         }
+
+        [Fact]
+        public void AutoCase_CommandVisualLcpAndExactCommitRules()
+        {
+            var validator = new CommandValidator(signalRender: null);
+            validator.SetSessionCommandsForTest(new[] { "Get-Command", "Where-Object", "where", "mkdir" });
+            validator.SetModuleCommandsForTest(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Get-PSDrive", "Get-PSCallStack", "Get-ChildItem", "Select-Object" },
+                "test-modules");
+            validator.SetPathCommandsForTest(
+                new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "git", "ARP", "ARP.EXE" },
+                "test-path");
+
+            // Unambiguous PowerShell command prefixes re-case via LCP.
+            Assert.Equal("Get-", validator.TryGetVisualCommandCasing("get-", null));
+            Assert.Equal("Get-PS", validator.TryGetVisualCommandCasing("get-ps", null));
+            Assert.Equal("Get-PSDrive", validator.TryGetVisualCommandCasing("get-psdrive", null));
+            Assert.Equal("Where-", validator.TryGetVisualCommandCasing("where-", null));
+            Assert.Equal("Where-O", validator.TryGetVisualCommandCasing("where-o", null));
+
+            // Disagreements / exact lowercase aliases / PATH executables stay lowercase.
+            Assert.Null(validator.TryGetVisualCommandCasing("g", null));       // `git` vs `Get-*`
+            Assert.Null(validator.TryGetVisualCommandCasing("where", null));   // exact lowercase alias `where`
+            Assert.Null(validator.TryGetVisualCommandCasing("git", null));     // lowercase native command
+            Assert.Null(validator.TryGetVisualCommandCasing("arp", null));     // Windows System32 ALL-CAPS never promoted
+
+            // Exact commit resolves PowerShell cmdlets and skips lowercase/PATH binaries.
+            Assert.True(validator.TryGetCanonicalCommandName("get-psdrive", null, out string canon1));
+            Assert.Equal("Get-PSDrive", canon1);
+            Assert.True(validator.TryGetCanonicalCommandName("where-object", null, out string canon2));
+            Assert.Equal("Where-Object", canon2);
+            Assert.False(validator.TryGetCanonicalCommandName("Get-PSDrive", null, out _));
+            Assert.False(validator.TryGetCanonicalCommandName("where", null, out _));
+            Assert.False(validator.TryGetCanonicalCommandName("arp", null, out _));
+            Assert.False(validator.TryGetCanonicalCommandName("git", null, out _));
+        }
+
+        [Fact]
+        public void AutoCase_PathSmartCaseLcpAndMultiSegmentWalking()
+        {
+            var rootEntries = new[] { "Desktop", "Documents", "Downloads", "MyDoc", "README.md", "readme.txt" };
+            Array.Sort(rootEntries, StringComparer.OrdinalIgnoreCase);
+
+            var docsEntries = new[] { "Programming", "Projects", "notes.txt" };
+            Array.Sort(docsEntries, StringComparer.OrdinalIgnoreCase);
+
+            string[] FakeDir(string dir)
+            {
+                if (string.Equals(dir, "/home/user", StringComparison.Ordinal)) return rootEntries;
+                if (string.Equals(dir, System.IO.Path.Combine("/home/user", "Documents"), StringComparison.Ordinal)) return docsEntries;
+                return null;
+            }
+
+            // Common-prefix casing like Fish (`Documents` + `Downloads` -> `Do`).
+            Assert.Equal("Do", PSConsoleReadLine.TryGetVisualPathCasingCore("do", "/home/user", FakeDir));
+            Assert.Equal("Documents", PSConsoleReadLine.TryGetVisualPathCasingCore("documents", "/home/user", FakeDir));
+
+            // Multi-segment walking: `documents/pro` -> `Documents/Pro`.
+            Assert.Equal("Documents/Pro", PSConsoleReadLine.TryGetVisualPathCasingCore("documents/pro", "/home/user", FakeDir));
+            Assert.Equal("./Documents/Proj", PSConsoleReadLine.TryGetVisualPathCasingCore("./documents/proj", "/home/user", FakeDir));
+
+            // Disagreeing case (`README.md` vs `readme.txt`) stays untouched.
+            Assert.Null(PSConsoleReadLine.TryGetVisualPathCasingCore("re", "/home/user", FakeDir));
+
+            // Fish smart-case: explicit uppercase letters that don't match stay untouched (`mkdir DOC`).
+            Assert.Null(PSConsoleReadLine.TryGetVisualPathCasingCore("DOC", "/home/user", FakeDir));
+            Assert.Equal("MyDoc", PSConsoleReadLine.TryGetVisualPathCasingCore("mydoc", "/home/user", FakeDir));
+            Assert.Equal("MyDoc", PSConsoleReadLine.TryGetVisualPathCasingCore("Mydoc", "/home/user", FakeDir));
+
+            // Exact-case match already exists -> never override.
+            var collision = new[] { "docs", "Docs" };
+            Array.Sort(collision, StringComparer.OrdinalIgnoreCase);
+            Assert.Null(PSConsoleReadLine.FindCommonPathSegmentCasing(collision, "docs"));
+        }
+
+        [Fact]
+        public void AutoCase_EndToEndCommandCommitPredictionAcceptAndNonMutatingPaths()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                // Ensure _console is not LegacyWin32Console (under redirected test stdout) before enabling predictions.
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 6));
+
+                // Seed deterministic command validator without depending on live host PATH/modules.
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "Where-Object", "mkdir" });
+                testValidator.SetModuleCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Get-PSDrive", "Get-ChildItem" },
+                    "test-modules");
+                testValidator.SetPathCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "git" },
+                    "test-path");
+                validatorField.SetValue(singleton, testValidator);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                // 1. Typing `get-psdrive -Name C<Enter>` commits canonical `Get-PSDrive`.
+                var r1 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("get-psdrive -Name C\r").ToArray());
+                Assert.Equal("Get-PSDrive -Name C", r1);
+
+                // 2. Pipeline commits all bare PowerShell commands on Space/|/Enter.
+                var r2 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("get-childitem | where-object\r").ToArray());
+                Assert.Equal("Get-ChildItem | Where-Object", r2);
+
+                // 3. Path arguments are NEVER mutated into _buffer on Enter (`mkdir do` stays `mkdir do`).
+                var r3 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("mkdir do\r").ToArray());
+                Assert.Equal("mkdir do", r3);
+
+                // 4. Accepting an inline history prediction replaces the case-mismatched prefix
+                // (`get-p` + RightArrow -> `Get-PSDrive -Name C`, NOT `get-pSDrive -Name C`).
+                PSConsoleReadLine.AddToHistory("Get-PSDrive -Name C");
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+                var seq4 = new List<ConsoleKeyInfo>();
+                seq4.AddRange(KeysFor("get-p"));
+                seq4.Add(right);
+                seq4.Add(enter);
+                var r4 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq4.ToArray());
+                Assert.Equal("Get-PSDrive -Name C", r4);
+
+                // 5. Accepting next suggestion word (Emacs `Alt+f` -> `ForwardWord` -> `AcceptNextSuggestionWord`) also fixes prefix case.
+                var altF = new ConsoleKeyInfo('f', ConsoleKey.F, shift: false, alt: true, control: false);
+                var seq5 = new List<ConsoleKeyInfo>();
+                seq5.AddRange(KeysFor("get-p"));
+                seq5.Add(altF);
+                seq5.Add(enter);
+                var r5 = RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq5.ToArray());
+                Assert.Equal("Get-PSDrive ", r5);
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
     }
 }

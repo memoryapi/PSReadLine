@@ -860,6 +860,7 @@ namespace Microsoft.PowerShell
 
             _commandValidator?.OnNewPrompt();
             _unixResizeWatcher?.ResetPending();
+            ResetAutoCaseState();
 
             _buffer.Clear();
             _edits = new List<EditItem>();

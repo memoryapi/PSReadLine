@@ -51,7 +51,8 @@ namespace Microsoft.PowerShell
                 Insert(new string(keyChar, count));
             }
             else if (!_singleton.TryInsertClosingDelimiterWithAutoOutdent(keyChar) &&
-                     !_singleton.TryHandleAutoPairSelfInsert(keyChar))
+                     !_singleton.TryHandleAutoPairSelfInsert(keyChar) &&
+                     !_singleton.TryCommitCommandAutoCaseAndInsert(keyChar))
             {
                 Insert(keyChar);
             }
@@ -91,7 +92,15 @@ namespace Microsoft.PowerShell
             _singleton._current = _singleton._buffer.Length;
 
             using var _ = _singleton._prediction.DisableScoped();
-            _singleton.Render(force: true);
+            _singleton._suppressVisualAutoCase = true;
+            try
+            {
+                _singleton.Render(force: true);
+            }
+            finally
+            {
+                _singleton._suppressVisualAutoCase = false;
+            }
 
             _singleton._console.Write("\x1b[91m^C\x1b[0m");
 
@@ -348,19 +357,29 @@ namespace Microsoft.PowerShell
                 return false;
             }
 
+            bool committedAutoCase = TryCommitCommandAutoCaseOnAcceptLine();
+
             // If text was pasted, for performance reasons we skip rendering for some time,
             // but if input is accepted, we won't have another chance to render.
             //
-            // Also - if there was an emphasis, we want to clear that before accepting
-            // and that requires rendering.
-            bool renderNeeded = _emphasisStart >= 0 || _queuedKeys.Count > 0;
+            // Also - if there was an emphasis or visual auto-case override, we want to clear
+            // that before accepting so scrollback shows the real executed buffer.
+            bool renderNeeded = _emphasisStart >= 0 || _queuedKeys.Count > 0 || _hasVisualAutoCaseOverride || committedAutoCase;
 
             _emphasisStart = -1;
             _emphasisLength = 0;
 
             if (renderNeeded)
             {
-                Render(force: true);
+                _suppressVisualAutoCase = true;
+                try
+                {
+                    Render(force: true);
+                }
+                finally
+                {
+                    _suppressVisualAutoCase = false;
+                }
             }
 
             // Only run validation if we haven't before.  If we have and status line shows an error,
