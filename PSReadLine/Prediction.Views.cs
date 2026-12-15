@@ -1261,8 +1261,10 @@ namespace Microsoft.PowerShell
             private int _renderedLength;
             private bool _alreadyAccepted;
             private bool _isFallbackSuggestion;
+            private FallbackInlineSuggestion? _fallbackSuggestion;
 
             internal string SuggestionText => _suggestionText;
+            internal FallbackInlineSuggestion? FallbackSuggestion => _fallbackSuggestion;
 
             internal PredictionInlineView(PSConsoleReadLine singleton)
                 : base(singleton)
@@ -1304,6 +1306,7 @@ namespace Microsoft.PowerShell
                     {
                         _alreadyAccepted = false;
                         _isFallbackSuggestion = false;
+                        _fallbackSuggestion = null;
                         _suggestionText = null;
                         _lastInputText = userInput;
 
@@ -1319,10 +1322,12 @@ namespace Microsoft.PowerShell
                             _predictorSession = null;
                         }
 
-                        if (_suggestionText == null)
+                        if (_suggestionText == null &&
+                            _singleton.TryGetFallbackInlineSuggestion(userInput, out var fallback))
                         {
-                            _suggestionText = _singleton.TryGetFallbackInlineSuggestion(userInput);
-                            _isFallbackSuggestion = _suggestionText != null;
+                            _suggestionText = fallback.DisplayText;
+                            _fallbackSuggestion = fallback;
+                            _isFallbackSuggestion = true;
                         }
                     }
                 }
@@ -1354,6 +1359,7 @@ namespace Microsoft.PowerShell
                                 _predictorSession = item.Session;
                                 _suggestionText = sug.SuggestionText;
                                 _isFallbackSuggestion = false;
+                                _fallbackSuggestion = null;
 
                                 if (_predictorSession.HasValue)
                                 {
@@ -1506,6 +1512,7 @@ namespace Microsoft.PowerShell
                 _predictorSession = null;
                 _alreadyAccepted = false;
                 _isFallbackSuggestion = false;
+                _fallbackSuggestion = null;
                 _renderedLength = 0;
             }
 

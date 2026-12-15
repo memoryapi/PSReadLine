@@ -5,6 +5,7 @@ Copyright (c) Microsoft Corporation.  All rights reserved.
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Runtime.InteropServices;
 
@@ -786,19 +787,45 @@ namespace Microsoft.PowerShell
             return result;
         }
 
+        internal readonly struct FallbackInlineSuggestion
+        {
+            public readonly string DisplayText;
+            public readonly string AcceptedText;
+            public readonly int TokenStart;
+            public readonly bool NeedsQuoting;
+            public readonly bool EscapeBrackets;
+
+            public FallbackInlineSuggestion(
+                string displayText,
+                string acceptedText,
+                int tokenStart,
+                bool needsQuoting,
+                bool escapeBrackets)
+            {
+                DisplayText = displayText;
+                AcceptedText = acceptedText;
+                TokenStart = tokenStart;
+                NeedsQuoting = needsQuoting;
+                EscapeBrackets = escapeBrackets;
+            }
+        }
+
         /// <summary>
         /// Provides a Fish-style fallback inline prediction from in-memory command indexes or
         /// cached filesystem entries when neither history nor plugin predictors return a match.
+        /// For unquoted paths containing spaces or PowerShell metacharacters, <see cref="FallbackInlineSuggestion.DisplayText"/>
+        /// previews the unquoted path inline while <see cref="FallbackInlineSuggestion.AcceptedText"/>
+        /// wraps the token in single quotes when accepted.
         /// </summary>
-        internal string TryGetFallbackInlineSuggestion(string userInput)
+        internal bool TryGetFallbackInlineSuggestion(string userInput, out FallbackInlineSuggestion result)
         {
+            result = default;
             if (!Options.AutoCaseCorrection ||
                 string.IsNullOrEmpty(userInput) ||
                 _ast == null ||
-                userInput.IndexOf('\n') >= 0 ||
-                char.IsWhiteSpace(userInput[userInput.Length - 1]))
+                userInput.IndexOf('\n') >= 0)
             {
-                return null;
+                return false;
             }
 
             int inputLen = userInput.Length;
@@ -820,37 +847,48 @@ namespace Microsoft.PowerShell
                     int start = cmdNameAst.Extent.StartOffset;
                     if (start < 0 || start >= inputLen)
                     {
-                        return null;
+                        return false;
                     }
 
                     string tokenText = userInput.Substring(start);
-                    string suggestion;
                     if (CommandValidator.IsFileSystemPathCommand(tokenText))
                     {
                         string cwd = GetLocalFileSystemDirectoryForAutoCase();
-                        suggestion = TryGetPathSuggestionCore(tokenText, cwd, directoriesOnly: false, Path.DirectorySeparatorChar, GetCachedDirectoryInfos);
-                    }
-                    else
-                    {
-                        suggestion = _commandValidator?.TryGetCommandSuggestion(tokenText, _engineIntrinsics);
+                        return TryBuildPathFallbackSuggestion(
+                            userInput, start, tokenText, isOpenSingleQuoted: false,
+                            commandName: null, cwd, directoriesOnly: false, out result);
                     }
 
-                    if (!string.IsNullOrEmpty(suggestion) &&
-                        suggestion.Length > tokenText.Length &&
-                        suggestion.StartsWith(tokenText, StringComparison.OrdinalIgnoreCase))
+                    string cmdSug = _commandValidator?.TryGetCommandSuggestion(tokenText, _engineIntrinsics);
+                    if (!string.IsNullOrEmpty(cmdSug) &&
+                        cmdSug.Length > tokenText.Length &&
+                        cmdSug.StartsWith(tokenText, StringComparison.OrdinalIgnoreCase))
                     {
-                        return userInput.Substring(0, start) + suggestion;
+                        string full = userInput.Substring(0, start) + cmdSug;
+                        result = new FallbackInlineSuggestion(full, full, start, needsQuoting: false, escapeBrackets: false);
+                        return true;
                     }
 
-                    return null;
+                    return false;
                 }
 
-                // 2. Bare path argument token at end of input (`cd do` -> `cd Documents/`, `mkdir do` -> `mkdir Documents/`).
+                // 2. Bare or open single-quoted path argument token at end of input
+                // (`cd do` -> `cd Documents/`, `mpv mix` -> preview `mpv Mix 19...ogg`, accept `mpv 'Mix 19...ogg'`,
+                // `mpv 'mix` -> `mpv 'Mix 19...ogg'`).
                 for (int i = 1; i < elements.Count; i++)
                 {
                     if (elements[i] is not StringConstantExpressionAst argAst ||
-                        argAst.StringConstantType != StringConstantType.BareWord ||
                         argAst.Extent.EndOffset != inputLen)
+                    {
+                        continue;
+                    }
+
+                    bool isBareWord = argAst.StringConstantType == StringConstantType.BareWord;
+                    bool isOpenSingleQuoted = !isBareWord
+                        && argAst.StringConstantType == StringConstantType.SingleQuoted
+                        && IsUnclosedSingleQuotedExtent(argAst.Extent.Text);
+
+                    if (!isBareWord && !isOpenSingleQuoted)
                     {
                         continue;
                     }
@@ -858,37 +896,223 @@ namespace Microsoft.PowerShell
                     int start = argAst.Extent.StartOffset;
                     if (start < 0 || start >= inputLen)
                     {
-                        return null;
+                        return false;
                     }
 
-                    string tokenText = userInput.Substring(start);
-                    if (tokenText.Length == 0 ||
-                        tokenText[0] == '-' ||
-                        tokenText.IndexOfAny(s_autoCaseInvalidPathChars) >= 0)
+                    string unquotedToken = isOpenSingleQuoted ? argAst.Value : userInput.Substring(start);
+                    if (string.IsNullOrEmpty(unquotedToken) ||
+                        (!isOpenSingleQuoted && unquotedToken[0] == '-') ||
+                        unquotedToken.IndexOfAny(s_autoCaseInvalidPathChars) >= 0)
                     {
-                        return null;
+                        return false;
                     }
 
                     string cwd = GetLocalFileSystemDirectoryForAutoCase();
                     if (string.IsNullOrEmpty(cwd))
                     {
-                        return null;
+                        return false;
                     }
 
-                    bool dirsOnly = IsDirectoryOnlyCommand(cmdAst.GetCommandName());
-                    string suggestion = TryGetPathSuggestionCore(tokenText, cwd, dirsOnly, Path.DirectorySeparatorChar, GetCachedDirectoryInfos);
-                    if (!string.IsNullOrEmpty(suggestion) &&
-                        suggestion.Length > tokenText.Length &&
-                        suggestion.StartsWith(tokenText, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return userInput.Substring(0, start) + suggestion;
-                    }
-
-                    return null;
+                    string cmdName = cmdAst.GetCommandName();
+                    bool dirsOnly = IsDirectoryOnlyCommand(cmdName);
+                    return TryBuildPathFallbackSuggestion(
+                        userInput, start, unquotedToken, isOpenSingleQuoted,
+                        cmdName, cwd, dirsOnly, out result);
                 }
             }
 
-            return null;
+            return false;
+        }
+
+        private bool TryBuildPathFallbackSuggestion(
+            string userInput,
+            int tokenStart,
+            string unquotedToken,
+            bool isOpenSingleQuoted,
+            string commandName,
+            string cwd,
+            bool directoriesOnly,
+            out FallbackInlineSuggestion result)
+        {
+            result = default;
+            if (string.IsNullOrEmpty(cwd))
+            {
+                return false;
+            }
+
+            string matchedPath = TryGetPathSuggestionCore(
+                unquotedToken,
+                cwd,
+                directoriesOnly,
+                Path.DirectorySeparatorChar,
+                GetCachedDirectoryInfos,
+                allowExactLengthMatch: isOpenSingleQuoted);
+
+            if (string.IsNullOrEmpty(matchedPath))
+            {
+                return false;
+            }
+
+            bool escapeBrackets = matchedPath.IndexOfAny(new[] { '[', ']' }) >= 0
+                && ShouldEscapeBracketsForCommand(commandName, _engineIntrinsics);
+
+            return TryFormatPathFallbackSuggestion(
+                userInput, tokenStart, matchedPath, isOpenSingleQuoted, escapeBrackets, out result);
+        }
+
+        internal static bool TryFormatPathFallbackSuggestion(
+            string userInput,
+            int tokenStart,
+            string matchedPath,
+            bool isOpenSingleQuoted,
+            bool escapeBrackets,
+            out FallbackInlineSuggestion result)
+        {
+            result = default;
+            if (string.IsNullOrEmpty(matchedPath) || tokenStart < 0 || tokenStart > userInput.Length)
+            {
+                return false;
+            }
+
+            string prefix = userInput.Substring(0, tokenStart);
+
+            if (isOpenSingleQuoted)
+            {
+                string escaped = EscapeSingleQuotedPath(matchedPath, escapeBrackets);
+                string full = prefix + "'" + escaped + "'";
+                if (full.Length > userInput.Length &&
+                    full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+                {
+                    result = new FallbackInlineSuggestion(full, full, tokenStart, needsQuoting: false, escapeBrackets: escapeBrackets);
+                    return true;
+                }
+
+                return false;
+            }
+
+            string display = prefix + matchedPath;
+            if (display.Length <= userInput.Length ||
+                !display.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            bool needsQuoting = matchedPath.IndexOfAny(s_autoCaseQuotingChars) >= 0;
+            if (!needsQuoting)
+            {
+                result = new FallbackInlineSuggestion(display, display, tokenStart, needsQuoting: false, escapeBrackets: false);
+                return true;
+            }
+
+            string quoted = prefix + "'" + EscapeSingleQuotedPath(matchedPath, escapeBrackets) + "'";
+            result = new FallbackInlineSuggestion(display, quoted, tokenStart, needsQuoting: true, escapeBrackets: escapeBrackets);
+            return true;
+        }
+
+        internal static string FormatPartialQuotedSuggestion(
+            FallbackInlineSuggestion fallback,
+            int acceptEndIndex)
+        {
+            if (acceptEndIndex >= fallback.DisplayText.Length)
+            {
+                return fallback.AcceptedText;
+            }
+
+            string prefix = fallback.DisplayText.Substring(0, fallback.TokenStart);
+            string partialPath = fallback.DisplayText.Substring(fallback.TokenStart, acceptEndIndex - fallback.TokenStart);
+            return prefix + "'" + EscapeSingleQuotedPath(partialPath, fallback.EscapeBrackets);
+        }
+
+        internal static string EscapeSingleQuotedPath(string path, bool escapeBrackets)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return path;
+            }
+
+            var sb = new System.Text.StringBuilder(path.Length + 4);
+            for (int i = 0; i < path.Length; i++)
+            {
+                char c = path[i];
+                if (c == '\'')
+                {
+                    sb.Append("''");
+                }
+                else if (escapeBrackets && (c == '[' || c == ']'))
+                {
+                    sb.Append('`');
+                    sb.Append(c);
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+
+            return sb.ToString();
+        }
+
+        internal static bool IsUnclosedSingleQuotedExtent(string rawText)
+        {
+            if (string.IsNullOrEmpty(rawText) || rawText[0] != '\'')
+            {
+                return false;
+            }
+
+            if (rawText.Length == 1)
+            {
+                return true;
+            }
+
+            // Count consecutive trailing single quotes after the opening quote:
+            // an odd count closes the string (`'foo'`, `'foo'''`), an even count leaves it open (`'foo`, `'foo''`).
+            int trailingQuotes = 0;
+            for (int i = rawText.Length - 1; i >= 1 && rawText[i] == '\''; i--)
+            {
+                trailingQuotes++;
+            }
+
+            return (trailingQuotes & 1) == 0;
+        }
+
+        private static bool ShouldEscapeBracketsForCommand(string commandName, EngineIntrinsics engineIntrinsics)
+        {
+            if (string.IsNullOrEmpty(commandName) || engineIntrinsics == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                foreach (var cmd in engineIntrinsics.InvokeCommand.GetCommands(
+                    commandName,
+                    CommandTypes.Cmdlet | CommandTypes.Alias | CommandTypes.Function,
+                    nameIsPattern: false))
+                {
+                    if (cmd is CmdletInfo)
+                    {
+                        return true;
+                    }
+
+                    if (cmd is AliasInfo alias && alias.ResolvedCommand is CmdletInfo)
+                    {
+                        return true;
+                    }
+
+                    // A user function (e.g. `ls` wrapping `eza` or `cd` wrapping `zoxide`) takes precedence
+                    // and expects literal paths unless it handles unescaping itself.
+                    if (cmd is FunctionInfo)
+                    {
+                        return false;
+                    }
+                }
+            }
+            catch
+            {
+                // Default to literal single-quoting if command metadata lookup fails.
+            }
+
+            return false;
         }
 
         private static bool IsDirectoryOnlyCommand(string commandName)
@@ -911,7 +1135,8 @@ namespace Microsoft.PowerShell
             string currentDirectory,
             bool directoriesOnly,
             char defaultSeparator,
-            Func<string, AutoCaseDirEntry[]> getDirEntries)
+            Func<string, AutoCaseDirEntry[]> getDirEntries,
+            bool allowExactLengthMatch = false)
         {
             if (string.IsNullOrEmpty(tokenText) || getDirEntries == null)
             {
@@ -992,7 +1217,7 @@ namespace Microsoft.PowerShell
                 if (!hasTrailingSeparator)
                 {
                     // Final partial segment: find best completion match in currentDir.
-                    return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, segment, directoriesOnly, preferredSep, getDirEntries);
+                    return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, segment, directoriesOnly, preferredSep, getDirEntries, allowExactLengthMatch);
                 }
 
                 if (segment == ".")
@@ -1038,7 +1263,7 @@ namespace Microsoft.PowerShell
             }
 
             // Token ended with a separator (e.g. `cd Documents/`): suggest the first child entry.
-            return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, string.Empty, directoriesOnly, preferredSep, getDirEntries);
+            return AppendBestPathSegmentSuggestion(prefixBuilder, currentDir, string.Empty, directoriesOnly, preferredSep, getDirEntries, allowExactLengthMatch);
         }
 
         private static string AppendBestPathSegmentSuggestion(
@@ -1047,7 +1272,8 @@ namespace Microsoft.PowerShell
             string typedSegment,
             bool directoriesOnly,
             char dirSeparator,
-            Func<string, AutoCaseDirEntry[]> getDirEntries)
+            Func<string, AutoCaseDirEntry[]> getDirEntries,
+            bool allowExactLengthMatch)
         {
             var entries = getDirEntries(currentDir);
             if (entries == null || entries.Length == 0)
@@ -1080,15 +1306,15 @@ namespace Microsoft.PowerShell
                     continue;
                 }
 
-                // Skip names requiring quoting so accepting an unquoted suggestion never produces broken syntax.
-                if (entry.Name.IndexOfAny(s_autoCaseQuotingChars) >= 0)
+                // Skip filenames with embedded control chars that cannot render inline cleanly.
+                if (entry.Name.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0)
                 {
                     continue;
                 }
 
-                // Must add at least one character (either longer name or trailing dir separator).
+                // Must add at least one character (longer name, trailing dir separator, or closing quote).
                 int effectiveLen = entry.Name.Length + (entry.IsDirectory ? 1 : 0);
-                if (effectiveLen <= typedSegment.Length)
+                if (!allowExactLengthMatch && effectiveLen <= typedSegment.Length)
                 {
                     continue;
                 }

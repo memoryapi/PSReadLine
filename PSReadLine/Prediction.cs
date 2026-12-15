@@ -116,7 +116,11 @@ namespace Microsoft.PowerShell
 
                 string suggestion = inlineView.SuggestionText;
                 string currentText = _singleton._buffer.ToString();
-                if (_singleton.Options.AutoCaseCorrection &&
+                if (inlineView.FallbackSuggestion is FallbackInlineSuggestion fb && fb.NeedsQuoting)
+                {
+                    Replace(0, currentText.Length, fb.AcceptedText);
+                }
+                else if (_singleton.Options.AutoCaseCorrection &&
                     suggestion.Length > currentText.Length &&
                     suggestion.StartsWith(currentText, StringComparison.OrdinalIgnoreCase) &&
                     !suggestion.StartsWith(currentText, StringComparison.Ordinal))
@@ -168,7 +172,11 @@ namespace Microsoft.PowerShell
 
                 string suggestion = inlineView.SuggestionText;
                 string currentText = _singleton._buffer.ToString();
-                if (_singleton.Options.AutoCaseCorrection &&
+                if (inlineView.FallbackSuggestion is FallbackInlineSuggestion fb && fb.NeedsQuoting)
+                {
+                    Replace(0, start, FormatPartialQuotedSuggestion(fb, index));
+                }
+                else if (_singleton.Options.AutoCaseCorrection &&
                     start > 0 &&
                     suggestion.Length >= index &&
                     suggestion.StartsWith(currentText, StringComparison.OrdinalIgnoreCase) &&

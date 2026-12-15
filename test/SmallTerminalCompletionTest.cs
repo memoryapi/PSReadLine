@@ -1901,8 +1901,65 @@ namespace Test
             // Smart-case explicit uppercase `DOC` does not match `Documents`.
             Assert.Null(PSConsoleReadLine.TryGetPathSuggestionCore("DOC", "/home/user", directoriesOnly: false, '/', FakeDir));
 
-            // Names needing quotes (`My Folder`) are skipped for unquoted bare tokens.
-            Assert.Null(PSConsoleReadLine.TryGetPathSuggestionCore("my", "/home/user", directoriesOnly: false, '/', FakeDir));
+            // Names with spaces (`My Folder`) are now suggested so inline preview + auto-quoting on accept works.
+            Assert.Equal("My Folder/", PSConsoleReadLine.TryGetPathSuggestionCore("my", "/home/user", directoriesOnly: false, '/', FakeDir));
+        }
+
+        [Fact]
+        public void PredictionFallback_QuotedPathFormattingEscapingAndPartialAccept()
+        {
+            // 1. Unquoted spaced path: previews unquoted inline, auto-quotes on full accept.
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "mpv mix", tokenStart: 4, "Mix 19.03.2023_128k.ogg",
+                isOpenSingleQuoted: false, escapeBrackets: false, out var spaced));
+            Assert.Equal("mpv Mix 19.03.2023_128k.ogg", spaced.DisplayText);
+            Assert.Equal("mpv 'Mix 19.03.2023_128k.ogg'", spaced.AcceptedText);
+            Assert.True(spaced.NeedsQuoting);
+
+            // Partial word accept inserts opening quote (`mpv 'Mix `) so next render continues inside single quotes.
+            Assert.Equal("mpv 'Mix ", PSConsoleReadLine.FormatPartialQuotedSuggestion(spaced, acceptEndIndex: 8));
+            Assert.Equal("mpv 'Mix 19.03.2023_128k.ogg'", PSConsoleReadLine.FormatPartialQuotedSuggestion(spaced, acceptEndIndex: spaced.DisplayText.Length));
+
+            // 2. Embedded apostrophe doubles `'` inside single quotes.
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "mpv it", tokenStart: 4, "it's a file.txt",
+                isOpenSingleQuoted: false, escapeBrackets: false, out var apos));
+            Assert.Equal("mpv it's a file.txt", apos.DisplayText);
+            Assert.Equal("mpv 'it''s a file.txt'", apos.AcceptedText);
+            Assert.True(apos.NeedsQuoting);
+
+            // 3. Already-open single-quoted path (`mpv 'mix` and `mpv 'Mix `) completes with closing quote.
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "mpv 'mix", tokenStart: 4, "Mix 19.03.2023_128k.ogg",
+                isOpenSingleQuoted: true, escapeBrackets: false, out var openQ));
+            Assert.Equal("mpv 'Mix 19.03.2023_128k.ogg'", openQ.DisplayText);
+            Assert.Equal("mpv 'Mix 19.03.2023_128k.ogg'", openQ.AcceptedText);
+            Assert.False(openQ.NeedsQuoting);
+
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "mpv 'Mix ", tokenStart: 4, "Mix 19.03.2023_128k.ogg",
+                isOpenSingleQuoted: true, escapeBrackets: false, out var openQSpace));
+            Assert.Equal("mpv 'Mix 19.03.2023_128k.ogg'", openQSpace.DisplayText);
+
+            // 4. Brackets escaped for PowerShell cmdlets, left literal for native commands.
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "mpv note", tokenStart: 4, "notes [1].txt",
+                isOpenSingleQuoted: false, escapeBrackets: false, out var nativeBrackets));
+            Assert.Equal("mpv 'notes [1].txt'", nativeBrackets.AcceptedText);
+
+            Assert.True(PSConsoleReadLine.TryFormatPathFallbackSuggestion(
+                "Get-Content note", tokenStart: 12, "notes [1].txt",
+                isOpenSingleQuoted: false, escapeBrackets: true, out var cmdletBrackets));
+            Assert.Equal("Get-Content 'notes `[1`].txt'", cmdletBrackets.AcceptedText);
+
+            // 5. Unclosed single-quote extent detection.
+            Assert.True(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'"));
+            Assert.True(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'mix"));
+            Assert.True(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'it''s"));
+            Assert.True(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'foo''"));
+            Assert.False(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'mix'"));
+            Assert.False(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("'it''s'"));
+            Assert.False(PSConsoleReadLine.IsUnclosedSingleQuotedExtent("mix"));
         }
 
         [Fact]
