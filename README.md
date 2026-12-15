@@ -18,6 +18,7 @@ Most of the code added in this fork was written with AI assistance (primarily **
 * **Path-component movement & kill functions:** Adds Fish-style `BackwardPathComponent`, `ForwardPathComponent`, `BackwardKillPathComponent`, and `KillPathComponent` functions that break on path and shell delimiters (`/`, `\`, `=`, `:`, `@`, etc.) while keeping `.`, `-`, `_`, and `~` together.
 * **Bracketed Paste Mode & multi-line paste protection (`-EnableBracketedPaste`):** Enables DECSET 2004 bracketed paste and guards unbracketed multi-line paste bursts so pasted multi-line blocks are inserted as a single undoable edit without prematurely executing lines or triggering completion.
 * **Block auto-indent & auto-outdent (`-AutoIndent`):** Indents continuation lines inside open `{`, `@{`, `(`, `@(`, and `$(` blocks (ignoring strings and comments), outdents on `}` / `)`, and supports 4-space soft-tab `Backspace`.
+* **Smart auto-pairs (`-AutoPair`):** AST-aware auto-pairing for `()`, `[]`, `{}`, `''`, and `""` with balanced skip-over, empty-pair `Backspace`, split-brace `Enter` into indented blocks, visual-selection wrapping, and guards against pairing inside strings/comments or before word characters.
 * **Wayland clipboard support:** Uses `wl-paste` / `wl-copy` when `WAYLAND_DISPLAY` is set on Linux, falling back to `xclip` and `xsel`.
 * **OSC 133;C prompt mark (`-EmitOsc133Marks`):** Emits `\x1b]133;C\x1b\\` on `AcceptLine` for terminal shell integration.
 * **Extended Unix key decoding:** Decodes xterm `modifyOtherKeys` and CSI u sequences so chords like `Shift+Enter`, `Ctrl+Enter`, and `Ctrl+Backspace` work on Linux/macOS terminals.
@@ -31,6 +32,7 @@ Set-PSReadLineOption `
     -UnderlineValidPaths `
     -EnableBracketedPaste `
     -AutoIndent `
+    -AutoPair `
     -EmitOsc133Marks `
     -Colors @{ InvalidCommand = '#f38ba8' }
 ```
@@ -42,6 +44,7 @@ Set-PSReadLineOption `
 | `-UnderlineValidPaths` | `$true` | Underline existing file and directory paths while typing |
 | `-EnableBracketedPaste` | `$true` | Enable bracketed paste and multi-line paste burst protection |
 | `-AutoIndent` | `$true` | Auto-indent open blocks on newline and outdent on `}` / `)` |
+| `-AutoPair` | `$true` | Smart AST-aware auto-pairing for brackets and quotes |
 | `-EmitOsc133Marks` | `$false` | Emit OSC `133;C` on `AcceptLine` |
 
 ### Additional Bindable Functions
