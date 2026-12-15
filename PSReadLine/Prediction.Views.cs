@@ -1342,9 +1342,20 @@ namespace Microsoft.PowerShell
                 var results = GetPredictionResults();
                 if (results?.Count > 0)
                 {
+                    bool hasHistorySuggestion = _suggestionText != null
+                        && !_isFallbackSuggestion
+                        && _predictorId == Guid.Empty;
+
                     foreach (var item in results)
                     {
                         if (item.Suggestions == null || item.Suggestions.Count == 0)
+                        {
+                            continue;
+                        }
+
+                        if (hasHistorySuggestion &&
+                            item.Name != null &&
+                            item.Name.EndsWith(" (Fallback)", StringComparison.Ordinal))
                         {
                             continue;
                         }
