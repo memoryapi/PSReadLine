@@ -1963,6 +1963,121 @@ namespace Test
         }
 
         [Fact]
+        public void ParameterAutoCase_PredictionVisualCasingAndCommit()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            // 1. Unit tests for core parameter LCP, exact commit, and specific-before-common suggestion priority.
+            var gciParams = PSConsoleReadLine.BuildCommandParams(new[]
+            {
+                "Attributes", "Depth", "Directory", "Exclude", "Force", "LiteralPath", "Path", "Recurse",
+                "Debug", "ErrorAction", "Verbose",
+            });
+
+            Assert.Equal("Lit", PSConsoleReadLine.TryGetVisualParameterCasingCore(gciParams, "lit"));
+            Assert.Equal("ErrorA", PSConsoleReadLine.TryGetVisualParameterCasingCore(gciParams, "errora"));
+            Assert.Null(PSConsoleReadLine.TryGetVisualParameterCasingCore(gciParams, "LiteralPath"));
+
+            Assert.True(PSConsoleReadLine.TryGetCanonicalParameterNameCore(gciParams, "recurse", out string canonRec));
+            Assert.Equal("Recurse", canonRec);
+            Assert.False(PSConsoleReadLine.TryGetCanonicalParameterNameCore(gciParams, "ea", out _));
+
+            // Specific parameters win over common parameters (`-Exclude` beats `-ErrorAction` for `-e`, bare `-` suggests `-Attributes`).
+            Assert.Equal("Attributes", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, ""));
+            Assert.Equal("Exclude", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, "e"));
+            Assert.Equal("ErrorAction", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, "err"));
+            Assert.Equal("LiteralPath", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, "lit"));
+
+            // Already-used parameters are skipped.
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Attributes", "Exclude" };
+            Assert.Equal("Depth", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, "", used));
+            Assert.Equal("ErrorAction", PSConsoleReadLine.TryGetParameterSuggestionCore(gciParams, "e", used));
+
+            // 2. End-to-end interactive ReadLine tests.
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 6));
+                PSConsoleReadLine.ClearHistory();
+
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "Get-ChildItem" });
+                testValidator.SetPathCommandsForTest(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "bash" }, "test-path");
+                validatorField.SetValue(singleton, testValidator);
+
+                singleton.SetCommandParametersForTest("Get-ChildItem", new[]
+                {
+                    "Attributes", "Depth", "Exclude", "Force", "LiteralPath", "Path", "Recurse",
+                    "Debug", "ErrorAction", "Verbose",
+                });
+                singleton.SetCommandParametersForTest("bash", null);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+                // `get-childitem -lit` + RightArrow -> `Get-ChildItem -LiteralPath`
+                var seq1 = new List<ConsoleKeyInfo>();
+                seq1.AddRange(KeysFor("get-childitem -lit"));
+                seq1.Add(right);
+                seq1.Add(enter);
+                Assert.Equal("Get-ChildItem -LiteralPath", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq1.ToArray()));
+
+                // `get-childitem -` + RightArrow -> `Get-ChildItem -Attributes` (with empty history so fallback runs)
+                PSConsoleReadLine.ClearHistory();
+                var seq2 = new List<ConsoleKeyInfo>();
+                seq2.AddRange(KeysFor("get-childitem -"));
+                seq2.Add(right);
+                seq2.Add(enter);
+                Assert.Equal("Get-ChildItem -Attributes", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq2.ToArray()));
+
+                // Colon delimiter commits exact parameter casing (`-recurse:$false` -> `-Recurse:$false`).
+                Assert.Equal("Get-ChildItem -Recurse:$false", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("get-childitem -recurse:$false\r").ToArray()));
+
+                // Native command (`bash --`) is untouched by PowerShell parameter casing.
+                Assert.Equal("bash --", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _,
+                    KeysFor("bash --\r").ToArray()));
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
+
+        [Fact]
         public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
         {
             static List<ConsoleKeyInfo> KeysFor(string s)
