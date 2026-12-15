@@ -21,7 +21,7 @@ Most of the code added in this fork was written with AI assistance (primarily **
 * **Smart auto-pairs (`-AutoPair`):** AST-aware auto-pairing for `()`, `[]`, `{}`, `''`, and `""` with balanced skip-over, empty-pair `Backspace`, split-brace `Enter` into indented blocks, visual-selection wrapping, and guards against pairing inside strings/comments or before word characters.
 * **Wayland clipboard support:** Uses `wl-paste` / `wl-copy` when `WAYLAND_DISPLAY` is set on Linux, falling back to `xclip` and `xsel`.
 * **OSC 133;C prompt mark (`-EmitOsc133Marks`):** Emits `\x1b]133;C\x1b\\` on `AcceptLine` for terminal shell integration.
-* **Extended Unix key decoding:** Decodes xterm `modifyOtherKeys` and CSI u sequences so chords like `Shift+Enter`, `Ctrl+Enter`, and `Ctrl+Backspace` work on Linux/macOS terminals.
+* **Extended Unix key decoding:** Decodes xterm `modifyOtherKeys` and CSI u sequences (`Shift+Enter`, `Ctrl+Enter`, `Ctrl+Backspace`) and normalizes cooked-mode LF (`0x0A`) so type-ahead commands queued during native processes execute immediately on Linux/macOS.
 * **Live Unix terminal resize handling:** Redraws the prompt immediately on `SIGWINCH` on Linux/macOS without waiting for a keypress.
 
 ## Additional Options
