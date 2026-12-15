@@ -4,6 +4,7 @@ Copyright (c) Microsoft Corporation.  All rights reserved.
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
@@ -69,7 +70,7 @@ namespace Microsoft.PowerShell
                 return _queuedKeys.Dequeue();
             }
 
-            return ReadKey(allowDeferredRender: false);
+            return ReadKey(allowDeferredRender: false, normalizeUnixLineFeed: false);
         }
 
         private void PrependQueuedKeys(IReadOnlyList<PSKeyInfo> keys)
@@ -102,6 +103,11 @@ namespace Microsoft.PowerShell
 
         private static void AppendPastedKey(StringBuilder sb, PSKeyInfo key, ref bool lastWasCR)
         {
+            AppendPastedKey(sb, key, ref lastWasCR, isUnix: !RuntimeInformation.IsOSPlatform(OSPlatform.Windows));
+        }
+
+        internal static void AppendPastedKey(StringBuilder sb, PSKeyInfo key, ref bool lastWasCR, bool isUnix)
+        {
             // Check Enter/CR before KeyChar == '\n' because PSKeyInfo.Enter.KeyChar is '\n'.
             if (key == Keys.Enter || key == Keys.CtrlM || key.KeyChar == '\r')
             {
@@ -110,7 +116,10 @@ namespace Microsoft.PowerShell
                 return;
             }
 
-            if (key == Keys.CtrlJ || key.KeyChar == '\n')
+            // On Unix, .NET 7+ StdInReader reports raw LF (0x0A) as (Key=Enter, Char='\n', Mod=Control)
+            // which becomes Keys.CtrlEnter; treat it as LF so CRLF pastes deduplicate cleanly and
+            // standalone LF pastes preserve newlines.
+            if (key == Keys.CtrlJ || key.KeyChar == '\n' || (isUnix && key == Keys.CtrlEnter))
             {
                 if (!lastWasCR)
                 {

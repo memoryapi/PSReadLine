@@ -198,7 +198,7 @@ namespace Microsoft.PowerShell
             }
         }
 
-        internal static PSKeyInfo ReadKey(bool allowDeferredRender = false)
+        internal static PSKeyInfo ReadKey(bool allowDeferredRender = false, bool normalizeUnixLineFeed = true)
         {
             // Reading a key is handled on a different thread.  During process shutdown,
             // PowerShell will wait in it's ConsoleCtrlHandler until the pipeline has completed.
@@ -405,6 +405,12 @@ namespace Microsoft.PowerShell
             }
 
             var key = _singleton._queuedKeys.Dequeue();
+            if (normalizeUnixLineFeed)
+            {
+                TryNormalizeUnixLineFeed(
+                    ref key,
+                    isUnix: !RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !IsRunningCI(_singleton._console));
+            }
             return key;
         }
 

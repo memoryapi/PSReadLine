@@ -1575,5 +1575,59 @@ namespace Test
             string formatted = PSConsoleReadLine.GetMenuItem(input, columnWidth);
             Assert.Equal(expectedCells, PSConsoleReadLine.LengthInBufferCells(formatted));
         }
+
+        [Fact]
+        public void UnixLineFeed_NormalizesRawCtrlEnterToEnterOnUnixOnly()
+        {
+            // .NET 7+ on Unix reports raw LF (0x0A, e.g. Enter buffered under cooked ICRNL
+            // during a native child process like `sleep 2`) as (Key=Enter, Char='\n', Mod=Control).
+            var unixLf = PSKeyInfo.FromConsoleKeyInfo(new ConsoleKeyInfo('\n', ConsoleKey.Enter, shift: false, alt: false, control: true));
+            Assert.Equal(Keys.CtrlEnter, unixLf);
+
+            var normalized = unixLf;
+            Assert.True(PSConsoleReadLine.TryNormalizeUnixLineFeed(ref normalized, isUnix: true));
+            Assert.Equal(Keys.Enter, normalized);
+
+            var windowsCtrlEnter = unixLf;
+            Assert.False(PSConsoleReadLine.TryNormalizeUnixLineFeed(ref windowsCtrlEnter, isUnix: false));
+            Assert.Equal(Keys.CtrlEnter, windowsCtrlEnter);
+
+            var shiftEnter = Keys.ShiftEnter;
+            Assert.False(PSConsoleReadLine.TryNormalizeUnixLineFeed(ref shiftEnter, isUnix: true));
+            Assert.Equal(Keys.ShiftEnter, shiftEnter);
+
+            var ctrlShiftEnter = Keys.CtrlShiftEnter;
+            Assert.False(PSConsoleReadLine.TryNormalizeUnixLineFeed(ref ctrlShiftEnter, isUnix: true));
+            Assert.Equal(Keys.CtrlShiftEnter, ctrlShiftEnter);
+        }
+
+        [Fact]
+        public void UnixLineFeed_BracketedPasteHandlesLfAndDeduplicatesCrLf()
+        {
+            // Unix CRLF paste: CR (Keys.Enter) followed by LF (Keys.CtrlEnter) -> single '\n'.
+            var crlf = new StringBuilder();
+            bool lastWasCR = false;
+            PSConsoleReadLine.AppendPastedKey(crlf, PSKeyInfo.From('a'), ref lastWasCR, isUnix: true);
+            PSConsoleReadLine.AppendPastedKey(crlf, Keys.Enter, ref lastWasCR, isUnix: true);
+            PSConsoleReadLine.AppendPastedKey(crlf, Keys.CtrlEnter, ref lastWasCR, isUnix: true);
+            PSConsoleReadLine.AppendPastedKey(crlf, PSKeyInfo.From('b'), ref lastWasCR, isUnix: true);
+            Assert.Equal("a\nb", crlf.ToString());
+
+            // Unix LF-only paste: standalone LF (Keys.CtrlEnter) -> '\n'.
+            var lfOnly = new StringBuilder();
+            lastWasCR = false;
+            PSConsoleReadLine.AppendPastedKey(lfOnly, PSKeyInfo.From('a'), ref lastWasCR, isUnix: true);
+            PSConsoleReadLine.AppendPastedKey(lfOnly, Keys.CtrlEnter, ref lastWasCR, isUnix: true);
+            PSConsoleReadLine.AppendPastedKey(lfOnly, PSKeyInfo.From('b'), ref lastWasCR, isUnix: true);
+            Assert.Equal("a\nb", lfOnly.ToString());
+
+            // Windows: Ctrl+Enter is not treated as LF.
+            var win = new StringBuilder();
+            lastWasCR = false;
+            PSConsoleReadLine.AppendPastedKey(win, PSKeyInfo.From('a'), ref lastWasCR, isUnix: false);
+            PSConsoleReadLine.AppendPastedKey(win, Keys.CtrlEnter, ref lastWasCR, isUnix: false);
+            PSConsoleReadLine.AppendPastedKey(win, PSKeyInfo.From('b'), ref lastWasCR, isUnix: false);
+            Assert.Equal("ab", win.ToString());
+        }
     }
 }

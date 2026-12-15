@@ -216,5 +216,29 @@ namespace Microsoft.PowerShell
             translated = PSKeyInfo.FromConsoleKeyInfo(cki);
             return true;
         }
+
+        /// <summary>
+        /// Normalize raw Unix LF (<c>0x0A</c>) reported by .NET 7+'s <c>Console.ReadKey()</c> as
+        /// <c>(Key=Enter, KeyChar='\n', Modifiers=Control)</c> (<see cref="Keys.CtrlEnter"/>) back
+        /// to <see cref="Keys.Enter"/>.
+        ///
+        /// When a native child process runs on Unix (e.g. <c>sleep 2</c>), .NET restores cooked
+        /// terminal mode (<c>ICANON | ICRNL</c>), so typing ahead and pressing Enter queues
+        /// <c>0x0A</c> instead of <c>0x0D</c>. Real <c>Ctrl+Enter</c> on modern Unix terminals
+        /// arrives as a CSI u / modifyOtherKeys sequence and is decoded later by
+        /// <see cref="TryTranslateExtendedCsiKey"/>, so normalizing raw <see cref="Keys.CtrlEnter"/>
+        /// fixes queued type-ahead commands (and standard Unix <c>Ctrl+J</c> accept-line) without
+        /// breaking extended <c>Ctrl+Enter</c>.
+        /// </summary>
+        internal static bool TryNormalizeUnixLineFeed(ref PSKeyInfo key, bool isUnix)
+        {
+            if (isUnix && key == Keys.CtrlEnter)
+            {
+                key = Keys.Enter;
+                return true;
+            }
+
+            return false;
+        }
     }
 }
