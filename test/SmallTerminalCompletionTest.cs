@@ -2269,6 +2269,147 @@ namespace Test
         }
 
         [Fact]
+        public void FishSpec_VariableAndStaticEnumValidateSetPredictions()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            // 1. Variable prefix splitting (requires >= 1 char after `$` / `$env:`).
+            Assert.False(PSConsoleReadLine.TrySplitVariablePrefix("$", out _, out _, out _));
+            Assert.False(PSConsoleReadLine.TrySplitVariablePrefix("$env:", out _, out _, out _));
+            Assert.True(PSConsoleReadLine.TrySplitVariablePrefix("$HO", out string s1, out string n1, out bool env1));
+            Assert.Equal("$", s1); Assert.Equal("HO", n1); Assert.False(env1);
+            Assert.True(PSConsoleReadLine.TrySplitVariablePrefix("$env:PA", out string s2, out string n2, out bool env2));
+            Assert.Equal("$env:", s2); Assert.Equal("PA", n2); Assert.True(env2);
+
+            // 2. Variable matching + directory suffix.
+            var shellVars = new[]
+            {
+                new PSConsoleReadLine.AutoCaseVarEntry("HOME", true),
+                new PSConsoleReadLine.AutoCaseVarEntry("PSVersionTable", false),
+                new PSConsoleReadLine.AutoCaseVarEntry("PWD", true),
+            };
+            Array.Sort(shellVars, static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+            var envVars = new[]
+            {
+                new PSConsoleReadLine.AutoCaseVarEntry("EDITOR", false),
+                new PSConsoleReadLine.AutoCaseVarEntry("PATH", false),
+            };
+            Array.Sort(envVars, static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+
+            Assert.Equal("$HOME/", PSConsoleReadLine.TryGetVariableSuggestionCore(shellVars, "$", "ho", '/'));
+            Assert.Equal("$PSVersionTable", PSConsoleReadLine.TryGetVariableSuggestionCore(shellVars, "$", "psver", '/'));
+            Assert.Equal("$env:PATH", PSConsoleReadLine.TryGetVariableSuggestionCore(envVars, "$env:", "pa", '/'));
+
+            // 3. End-to-end ReadLine tests for variables + Enum/ValidateSet parameter values.
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 6));
+                PSConsoleReadLine.ClearHistory();
+
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "Get-ChildItem", "Set-PSReadLineOption", "echo" });
+                validatorField.SetValue(singleton, testValidator);
+
+                var eaValues = new[] { "Break", "Continue", "Ignore", "Inquire", "SilentlyContinue", "Stop" };
+                var editModeValues = new[] { "Emacs", "Vi", "Windows" };
+                singleton.SetCommandParametersForTest(
+                    "Get-ChildItem",
+                    new[] { "ErrorAction", "Path" },
+                    new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase) { ["ErrorAction"] = eaValues },
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["ea"] = "ErrorAction" });
+                singleton.SetCommandParametersForTest(
+                    "Set-PSReadLineOption",
+                    new[] { "EditMode" },
+                    new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase) { ["EditMode"] = editModeValues });
+                singleton.SetVariablesForTest(shellVars, envVars);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+                // Shell & env variable prediction (`echo $psver` -> `echo $PSVersionTable`, `echo $env:pa` -> `echo $env:PATH`).
+                var seq1 = new List<ConsoleKeyInfo>();
+                seq1.AddRange(KeysFor("echo $psver"));
+                seq1.Add(right);
+                seq1.Add(enter);
+                Assert.Equal("echo $PSVersionTable", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq1.ToArray()));
+
+                var seq2 = new List<ConsoleKeyInfo>();
+                seq2.AddRange(KeysFor("echo $env:pa"));
+                seq2.Add(right);
+                seq2.Add(enter);
+                Assert.Equal("echo $env:PATH", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq2.ToArray()));
+
+                // Enum parameter value prediction (`-ErrorAction sil` -> `SilentlyContinue`, alias `-ea sil`, colon `-ErrorAction:sil`).
+                var seq3 = new List<ConsoleKeyInfo>();
+                seq3.AddRange(KeysFor("get-childitem -erroraction sil"));
+                seq3.Add(right);
+                seq3.Add(enter);
+                Assert.Equal("Get-ChildItem -ErrorAction SilentlyContinue", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq3.ToArray()));
+
+                PSConsoleReadLine.ClearHistory();
+                var seq4 = new List<ConsoleKeyInfo>();
+                seq4.AddRange(KeysFor("get-childitem -ea sil"));
+                seq4.Add(right);
+                seq4.Add(enter);
+                Assert.Equal("Get-ChildItem -ea SilentlyContinue", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq4.ToArray()));
+
+                PSConsoleReadLine.ClearHistory();
+                var seq5 = new List<ConsoleKeyInfo>();
+                seq5.AddRange(KeysFor("get-childitem -erroraction:sil"));
+                seq5.Add(right);
+                seq5.Add(enter);
+                Assert.Equal("Get-ChildItem -ErrorAction:SilentlyContinue", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq5.ToArray()));
+
+                // ValidateSet / Enum (`Set-PSReadLineOption -EditMode em` -> `Emacs`).
+                PSConsoleReadLine.ClearHistory();
+                var seq6 = new List<ConsoleKeyInfo>();
+                seq6.AddRange(KeysFor("set-psreadlineoption -editmode em"));
+                seq6.Add(right);
+                seq6.Add(enter);
+                Assert.Equal("Set-PSReadLineOption -EditMode Emacs", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq6.ToArray()));
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
+
+        [Fact]
         public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
         {
             static List<ConsoleKeyInfo> KeysFor(string s)

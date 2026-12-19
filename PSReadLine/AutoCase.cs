@@ -27,11 +27,31 @@ namespace Microsoft.PowerShell
             public CanonicalCommandIndex AllParams;
             public string[] SpecificParams;
             public string[] CommonParams;
+            public Dictionary<string, string[]> StaticValues;
+            public Dictionary<string, string> AliasToParam;
             public long ExpiresAtTicks;
+        }
+
+        internal readonly struct AutoCaseVarEntry
+        {
+            public readonly string Name;
+            public readonly bool IsDirectory;
+
+            public AutoCaseVarEntry(string name, bool isDirectory)
+            {
+                Name = name;
+                IsDirectory = isDirectory;
+            }
         }
 
         private readonly Dictionary<string, AutoCaseCommandParams> _autoCaseParamCache =
             new Dictionary<string, AutoCaseCommandParams>(StringComparer.OrdinalIgnoreCase);
+
+        private AutoCaseVarEntry[] _autoCaseShellVars;
+        private long _autoCaseShellVarsExpiresAtTicks;
+        private AutoCaseVarEntry[] _autoCaseEnvVars;
+        private long _autoCaseEnvVarsExpiresAtTicks;
+        private static readonly long AutoCaseVarCacheTtlTicks = TimeSpan.FromSeconds(10).Ticks;
 
         private readonly Dictionary<string, bool> _historyValidationCache =
             new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -1052,6 +1072,13 @@ namespace Microsoft.PowerShell
 
             int inputLen = userInput.Length;
 
+            // 0. Variable name prediction (`$PSVer` -> `$PSVersionTable`, `$HO` -> `$HOME/`, `$env:PA` -> `$env:PATH`).
+            // Exclusive per Fish Spec §5A: when cursor is at the end of a variable token, only variable suggestions run.
+            if (TryGetVariableFallbackSuggestion(userInput, out result))
+            {
+                return true;
+            }
+
             foreach (var node in _ast.FindAll(static n => n is CommandAst, searchNestedScriptBlocks: true))
             {
                 var cmdAst = (CommandAst)node;
@@ -1104,28 +1131,54 @@ namespace Microsoft.PowerShell
                         continue;
                     }
 
-                    if (elements[i] is CommandParameterAst paramAst &&
-                        paramAst.Argument == null &&
-                        !string.IsNullOrEmpty(paramAst.ParameterName) &&
-                        !paramAst.Extent.Text.EndsWith(':'))
+                    if (elements[i] is CommandParameterAst paramAst)
                     {
-                        int start = paramAst.Extent.StartOffset;
-                        if (start < 0 || start >= inputLen)
+                        // Case A: `-ErrorAction:Sil` (parameter with colon-attached static Enum/ValidateSet argument).
+                        if (paramAst.Argument is StringConstantExpressionAst attachedArg &&
+                            attachedArg.StringConstantType == StringConstantType.BareWord &&
+                            attachedArg.Extent.EndOffset == inputLen &&
+                            !string.IsNullOrEmpty(paramAst.ParameterName))
                         {
+                            int valStart = attachedArg.Extent.StartOffset;
+                            string typedVal = userInput.Substring(valStart);
+                            var cmdParams = GetCachedCommandParameters(cmdName);
+                            string valSug = TryGetStaticParamValueSuggestionCore(cmdParams, paramAst.ParameterName, typedVal);
+                            if (!string.IsNullOrEmpty(valSug))
+                            {
+                                string full = userInput.Substring(0, valStart) + valSug;
+                                if (full.Length > userInput.Length &&
+                                    full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    result = new FallbackInlineSuggestion(full, full, valStart, needsQuoting: false, escapeBrackets: false);
+                                    return true;
+                                }
+                            }
                             return false;
                         }
 
-                        var cmdParams = GetCachedCommandParameters(cmdName);
-                        var usedParams = CollectUsedParameters(elements, skipIndex: i);
-                        string paramSug = TryGetParameterSuggestionCore(cmdParams, paramAst.ParameterName, usedParams);
-                        if (!string.IsNullOrEmpty(paramSug))
+                        // Case B: `-lit` (incomplete parameter name).
+                        if (paramAst.Argument == null &&
+                            !string.IsNullOrEmpty(paramAst.ParameterName) &&
+                            !paramAst.Extent.Text.EndsWith(':'))
                         {
-                            string full = userInput.Substring(0, start) + "-" + paramSug;
-                            if (full.Length > userInput.Length &&
-                                full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+                            int start = paramAst.Extent.StartOffset;
+                            if (start < 0 || start >= inputLen)
                             {
-                                result = new FallbackInlineSuggestion(full, full, start, needsQuoting: false, escapeBrackets: false);
-                                return true;
+                                return false;
+                            }
+
+                            var cmdParams = GetCachedCommandParameters(cmdName);
+                            var usedParams = CollectUsedParameters(elements, skipIndex: i);
+                            string paramSug = TryGetParameterSuggestionCore(cmdParams, paramAst.ParameterName, usedParams);
+                            if (!string.IsNullOrEmpty(paramSug))
+                            {
+                                string full = userInput.Substring(0, start) + "-" + paramSug;
+                                if (full.Length > userInput.Length &&
+                                    full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    result = new FallbackInlineSuggestion(full, full, start, needsQuoting: false, escapeBrackets: false);
+                                    return true;
+                                }
                             }
                         }
 
@@ -1176,6 +1229,27 @@ namespace Microsoft.PowerShell
                         unquotedToken.IndexOfAny(s_autoCaseInvalidPathChars) >= 0)
                     {
                         return false;
+                    }
+
+                    // Static Enum / [ValidateSet] parameter value prediction (`-ErrorAction Sil` -> `SilentlyContinue`,
+                    // `Set-PSReadLineOption -EditMode Em` -> `Emacs`).
+                    if (isBareWord && i > 1 &&
+                        elements[i - 1] is CommandParameterAst prevParam &&
+                        prevParam.Argument == null &&
+                        !string.IsNullOrEmpty(prevParam.ParameterName))
+                    {
+                        var cmdParams = GetCachedCommandParameters(cmdName);
+                        string valSug = TryGetStaticParamValueSuggestionCore(cmdParams, prevParam.ParameterName, unquotedToken);
+                        if (!string.IsNullOrEmpty(valSug))
+                        {
+                            string full = userInput.Substring(0, argStart) + valSug;
+                            if (full.Length > userInput.Length &&
+                                full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+                            {
+                                result = new FallbackInlineSuggestion(full, full, argStart, needsQuoting: false, escapeBrackets: false);
+                                return true;
+                            }
+                        }
                     }
 
                     // Command-name arguments (`help get-psdr`, `Get-Command get-ch`) suggest from command index.
@@ -1423,7 +1497,10 @@ namespace Microsoft.PowerShell
             return used;
         }
 
-        internal static AutoCaseCommandParams BuildCommandParams(IEnumerable<string> paramNames)
+        internal static AutoCaseCommandParams BuildCommandParams(
+            IEnumerable<string> paramNames,
+            Dictionary<string, string[]> staticValues = null,
+            Dictionary<string, string> aliasToParam = null)
         {
             if (paramNames == null)
             {
@@ -1464,21 +1541,447 @@ namespace Microsoft.PowerShell
                 AllParams = CanonicalCommandIndex.Create(all),
                 SpecificParams = specific.ToArray(),
                 CommonParams = common.ToArray(),
+                StaticValues = staticValues,
+                AliasToParam = aliasToParam,
                 ExpiresAtTicks = DateTime.UtcNow.Ticks + AutoCaseParamCacheTtlTicks,
             };
         }
 
-        internal void SetCommandParametersForTest(string commandName, IEnumerable<string> paramNames)
+        private static AutoCaseCommandParams BuildCommandParamsFromMetadata(Dictionary<string, ParameterMetadata> parameters)
+        {
+            if (parameters == null || parameters.Count == 0)
+            {
+                return null;
+            }
+
+            Dictionary<string, string[]> staticValues = null;
+            Dictionary<string, string> aliasToParam = null;
+
+            foreach (var kvp in parameters)
+            {
+                string paramName = kvp.Key;
+                ParameterMetadata meta = kvp.Value;
+                if (meta == null || string.IsNullOrEmpty(paramName))
+                {
+                    continue;
+                }
+
+                if (meta.Aliases != null && meta.Aliases.Count > 0)
+                {
+                    aliasToParam ??= new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (var alias in meta.Aliases)
+                    {
+                        if (!string.IsNullOrEmpty(alias) && !aliasToParam.ContainsKey(alias))
+                        {
+                            aliasToParam[alias] = paramName;
+                        }
+                    }
+                }
+
+                string[] values = ExtractStaticParameterValues(meta);
+                if (values != null && values.Length > 0)
+                {
+                    staticValues ??= new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+                    staticValues[paramName] = values;
+                }
+            }
+
+            return BuildCommandParams(parameters.Keys, staticValues, aliasToParam);
+        }
+
+        private static string[] ExtractStaticParameterValues(ParameterMetadata meta)
+        {
+            try
+            {
+                if (meta.Attributes != null)
+                {
+                    foreach (var attr in meta.Attributes)
+                    {
+                        if (attr is ValidateSetAttribute validateSet &&
+                            validateSet.ValidValues != null &&
+                            validateSet.ValidValues.Count > 0)
+                        {
+                            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var v in validateSet.ValidValues)
+                            {
+                                if (!string.IsNullOrEmpty(v))
+                                {
+                                    set.Add(v);
+                                }
+                            }
+                            if (set.Count > 0)
+                            {
+                                var arr = new string[set.Count];
+                                set.CopyTo(arr);
+                                Array.Sort(arr, StringComparer.OrdinalIgnoreCase);
+                                return arr;
+                            }
+                        }
+                    }
+                }
+
+                Type paramType = meta.ParameterType;
+                if (paramType != null)
+                {
+                    if (paramType.IsArray)
+                    {
+                        paramType = paramType.GetElementType();
+                    }
+                    paramType = Nullable.GetUnderlyingType(paramType) ?? paramType;
+                    if (paramType != null && paramType.IsEnum)
+                    {
+                        var names = Enum.GetNames(paramType);
+                        if (names.Length > 0)
+                        {
+                            Array.Sort(names, StringComparer.OrdinalIgnoreCase);
+                            return names;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore any reflection edge case on custom parameter metadata.
+            }
+
+            return null;
+        }
+
+        internal static string TryGetStaticParamValueSuggestionCore(
+            AutoCaseCommandParams cmdParams,
+            string paramName,
+            string typedValuePrefix)
+        {
+            if (cmdParams?.StaticValues == null ||
+                string.IsNullOrEmpty(paramName) ||
+                string.IsNullOrEmpty(typedValuePrefix))
+            {
+                return null;
+            }
+
+            string resolvedParam = paramName;
+            if (!cmdParams.StaticValues.TryGetValue(resolvedParam, out string[] values))
+            {
+                if (cmdParams.AliasToParam == null ||
+                    !cmdParams.AliasToParam.TryGetValue(paramName, out resolvedParam) ||
+                    !cmdParams.StaticValues.TryGetValue(resolvedParam, out values))
+                {
+                    return null;
+                }
+            }
+
+            return FindFirstMatchingParam(values, typedValuePrefix, usedParams: null);
+        }
+
+        private bool TryGetVariableFallbackSuggestion(string userInput, out FallbackInlineSuggestion result)
+        {
+            result = default;
+            if (_tokens == null || string.IsNullOrEmpty(userInput))
+            {
+                return false;
+            }
+
+            VariableToken varToken = FindVariableTokenEndingAt(_tokens, userInput.Length);
+            if (varToken == null)
+            {
+                return false;
+            }
+
+            int start = varToken.Extent.StartOffset;
+            if (start < 0 || start >= userInput.Length)
+            {
+                return false;
+            }
+
+            string rawVar = userInput.Substring(start);
+            if (!TrySplitVariablePrefix(rawVar, out string sigilPrefix, out string typedName, out bool isEnvDrive))
+            {
+                return false;
+            }
+
+            AutoCaseVarEntry[] entries = isEnvDrive ? GetCachedEnvVariables() : GetCachedShellVariables();
+            string matched = TryGetVariableSuggestionCore(entries, sigilPrefix, typedName, Path.DirectorySeparatorChar);
+            if (string.IsNullOrEmpty(matched))
+            {
+                return false;
+            }
+
+            string full = userInput.Substring(0, start) + matched;
+            if (full.Length <= userInput.Length ||
+                !full.StartsWith(userInput, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            result = new FallbackInlineSuggestion(full, full, start, needsQuoting: false, escapeBrackets: false);
+            return true;
+        }
+
+        private static VariableToken FindVariableTokenEndingAt(Token[] tokens, int endOffset)
+        {
+            for (int i = tokens.Length - 1; i >= 0; i--)
+            {
+                var tok = tokens[i];
+                if (tok.Extent.EndOffset < endOffset)
+                {
+                    break;
+                }
+
+                if (tok is VariableToken vt && vt.Extent.EndOffset == endOffset)
+                {
+                    return vt;
+                }
+
+                if (tok is StringExpandableToken strTok && strTok.NestedTokens != null)
+                {
+                    for (int j = strTok.NestedTokens.Count - 1; j >= 0; j--)
+                    {
+                        if (strTok.NestedTokens[j] is VariableToken nestedVt &&
+                            nestedVt.Extent.EndOffset == endOffset)
+                        {
+                            return nestedVt;
+                        }
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        internal static bool TrySplitVariablePrefix(
+            string rawVarToken,
+            out string sigilPrefix,
+            out string typedName,
+            out bool isEnvDrive)
+        {
+            sigilPrefix = null;
+            typedName = null;
+            isEnvDrive = false;
+
+            if (string.IsNullOrEmpty(rawVarToken) || rawVarToken[0] != '$' || rawVarToken.Length < 2)
+            {
+                return false;
+            }
+
+            // Skip braced `${...}` and splatted `@var` syntax.
+            if (rawVarToken[1] == '{')
+            {
+                return false;
+            }
+
+            int colonIdx = rawVarToken.IndexOf(':');
+            if (colonIdx > 1)
+            {
+                string drive = rawVarToken.Substring(1, colonIdx - 1);
+                if (string.Equals(drive, "env", StringComparison.OrdinalIgnoreCase))
+                {
+                    isEnvDrive = true;
+                }
+                else if (!string.Equals(drive, "global", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(drive, "script", StringComparison.OrdinalIgnoreCase) &&
+                         !string.Equals(drive, "local", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                // Require at least 1 character after `$env:` / `$global:` (Fish Spec §5A).
+                if (colonIdx + 1 >= rawVarToken.Length)
+                {
+                    return false;
+                }
+
+                sigilPrefix = rawVarToken.Substring(0, colonIdx + 1);
+                typedName = rawVarToken.Substring(colonIdx + 1);
+                return true;
+            }
+
+            sigilPrefix = "$";
+            typedName = rawVarToken.Substring(1);
+            return typedName.Length > 0;
+        }
+
+        internal static string TryGetVariableSuggestionCore(
+            AutoCaseVarEntry[] sortedVars,
+            string sigilPrefix,
+            string typedName,
+            char dirSeparator)
+        {
+            if (sortedVars == null || sortedVars.Length == 0 || string.IsNullOrEmpty(typedName))
+            {
+                return null;
+            }
+
+            int len = typedName.Length;
+            int idx = LowerBoundVars(sortedVars, typedName);
+            AutoCaseVarEntry? bestExactCase = null;
+            AutoCaseVarEntry? bestAnyCase = null;
+
+            while (idx < sortedVars.Length)
+            {
+                var entry = sortedVars[idx++];
+                if (!entry.Name.StartsWith(typedName, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                int effectiveLen = entry.Name.Length + (entry.IsDirectory ? 1 : 0);
+                if (effectiveLen <= len)
+                {
+                    continue;
+                }
+
+                if (entry.Name.StartsWith(typedName, StringComparison.Ordinal))
+                {
+                    bestExactCase = entry;
+                    break;
+                }
+
+                bestAnyCase ??= entry;
+            }
+
+            var chosen = bestExactCase ?? bestAnyCase;
+            if (!chosen.HasValue)
+            {
+                return null;
+            }
+
+            return chosen.Value.IsDirectory
+                ? sigilPrefix + chosen.Value.Name + dirSeparator
+                : sigilPrefix + chosen.Value.Name;
+        }
+
+        private static int LowerBoundVars(AutoCaseVarEntry[] sorted, string value)
+        {
+            int lo = 0;
+            int hi = sorted.Length;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (StringComparer.OrdinalIgnoreCase.Compare(sorted[mid].Name, value) < 0)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            return lo;
+        }
+
+        private AutoCaseVarEntry[] GetCachedEnvVariables()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            if (_autoCaseEnvVars != null && now < _autoCaseEnvVarsExpiresAtTicks)
+            {
+                return _autoCaseEnvVars;
+            }
+
+            try
+            {
+                var env = Environment.GetEnvironmentVariables();
+                var list = new List<AutoCaseVarEntry>(env.Count);
+                foreach (System.Collections.DictionaryEntry de in env)
+                {
+                    if (de.Key is string key && !string.IsNullOrEmpty(key))
+                    {
+                        bool isDir = de.Value is string s &&
+                            s.IndexOf(Path.PathSeparator) < 0 &&
+                            s.Length > 1 &&
+                            (s.IndexOf('/') >= 0 || s.IndexOf('\\') >= 0) &&
+                            Directory.Exists(s);
+                        list.Add(new AutoCaseVarEntry(key, isDir));
+                    }
+                }
+
+                list.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+                _autoCaseEnvVars = list.ToArray();
+            }
+            catch
+            {
+                _autoCaseEnvVars = Array.Empty<AutoCaseVarEntry>();
+            }
+
+            _autoCaseEnvVarsExpiresAtTicks = now + AutoCaseVarCacheTtlTicks;
+            return _autoCaseEnvVars;
+        }
+
+        private AutoCaseVarEntry[] GetCachedShellVariables()
+        {
+            long now = DateTime.UtcNow.Ticks;
+            if (_autoCaseShellVars != null && now < _autoCaseShellVarsExpiresAtTicks)
+            {
+                return _autoCaseShellVars;
+            }
+
+            if (_engineIntrinsics == null)
+            {
+                return Array.Empty<AutoCaseVarEntry>();
+            }
+
+            try
+            {
+                var items = _engineIntrinsics.SessionState.InvokeProvider.Item.Get("Variable:*");
+                var list = new List<AutoCaseVarEntry>(items.Count);
+                foreach (var obj in items)
+                {
+                    if (obj?.BaseObject is PSVariable v && !string.IsNullOrEmpty(v.Name))
+                    {
+                        bool isDir = false;
+                        if (v.Value is string s && s.Length > 1 &&
+                            (s.IndexOf('/') >= 0 || s.IndexOf('\\') >= 0) &&
+                            Directory.Exists(s))
+                        {
+                            isDir = true;
+                        }
+                        else if (v.Value is PathInfo pi &&
+                                 pi.Provider?.Name == "FileSystem" &&
+                                 Directory.Exists(pi.ProviderPath))
+                        {
+                            isDir = true;
+                        }
+
+                        list.Add(new AutoCaseVarEntry(v.Name, isDir));
+                    }
+                }
+
+                list.Sort(static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+                _autoCaseShellVars = list.ToArray();
+            }
+            catch
+            {
+                _autoCaseShellVars = Array.Empty<AutoCaseVarEntry>();
+            }
+
+            _autoCaseShellVarsExpiresAtTicks = now + AutoCaseVarCacheTtlTicks;
+            return _autoCaseShellVars;
+        }
+
+        internal void SetCommandParametersForTest(
+            string commandName,
+            IEnumerable<string> paramNames,
+            Dictionary<string, string[]> staticValues = null,
+            Dictionary<string, string> aliasToParam = null)
         {
             if (string.IsNullOrEmpty(commandName))
             {
                 return;
             }
 
-            _autoCaseParamCache[commandName] = BuildCommandParams(paramNames) ?? new AutoCaseCommandParams
+            _autoCaseParamCache[commandName] = BuildCommandParams(paramNames, staticValues, aliasToParam) ?? new AutoCaseCommandParams
             {
                 ExpiresAtTicks = DateTime.UtcNow.Ticks + AutoCaseParamCacheTtlTicks,
             };
+        }
+
+        internal void SetVariablesForTest(AutoCaseVarEntry[] shellVars, AutoCaseVarEntry[] envVars)
+        {
+            long expires = DateTime.UtcNow.Ticks + TimeSpan.FromMinutes(5).Ticks;
+            _autoCaseShellVars = shellVars;
+            _autoCaseShellVarsExpiresAtTicks = expires;
+            _autoCaseEnvVars = envVars;
+            _autoCaseEnvVarsExpiresAtTicks = expires;
         }
 
         private AutoCaseCommandParams GetCachedCommandParameters(string commandName)
@@ -1518,7 +2021,7 @@ namespace Microsoft.PowerShell
                         var parameters = resolved.Parameters;
                         if (parameters != null && parameters.Count > 0)
                         {
-                            built = BuildCommandParams(parameters.Keys);
+                            built = BuildCommandParamsFromMetadata(parameters);
                         }
                         break;
                     }
