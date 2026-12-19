@@ -11,6 +11,11 @@ Most of the code added in this fork was written with AI assistance (primarily **
 ## Added Features
 
 * **Invalid command highlighting (`InvalidCommand` color):** Highlights commands that do not exist on `PATH`, in auto-loadable `PSModulePath` module manifests, or in the current PowerShell session as you type, using async background indexes and cached validation.
+* **Fish-style inline autosuggestions & live auto-casing (`-AutoCaseCorrection`):**
+  * Displays live visual canonical casing while typing for commands, cmdlet parameters, command-name arguments (`help`, `Get-Help`, `Get-Command`), and paths (without mutating path arguments unless accepted, and snapping back immediately if you type a disagreeing uppercase character).
+  * Uses Fish's 5-tier priority (exact-case history → exact-case live completion → case-insensitive history → smart-case/case-insensitive completion) with CWD-aware history validation (filtering out stale `cd` targets, missing commands, and non-existent local paths) and `(Fallback)` predictor plugin deference to history.
+  * Provides zero-latency inline completion fallback for never-run commands, PowerShell cmdlet/function parameters, `$variable` / `$env:` names, static `Enum`/`[ValidateSet]` values, spaced/quoted paths (auto-quoted on accept), and unique single-child directory chain descent for `cd`.
+* **Multi-line inline predictions:** Predicts, renders (dimmed with continuation prompts and terminal-height truncation), accepts, and continues full multi-line history commands across lines, while also extracting complete standalone commands from inside multi-line history blocks.
 * **Valid path underlining (`-UnderlineValidPaths`):** Underlines existing file and directory path arguments while typing.
 * **Paged & filterable completion menu:** Paged description layout with small-terminal overflow handling, plus live in-menu filtering across item names and descriptions with matched-substring highlighting.
 * **Fuzzy history search (`-HistorySearchFuzzy`):** Substring/fuzzy matching for `HistorySearchBackward` and `HistorySearchForward`.
@@ -29,6 +34,7 @@ Most of the code added in this fork was written with AI assistance (primarily **
 ```powershell
 Set-PSReadLineOption `
     -HistorySearchFuzzy `
+    -AutoCaseCorrection `
     -UnderlineValidPaths `
     -EnableBracketedPaste `
     -AutoIndent `
@@ -41,6 +47,7 @@ Set-PSReadLineOption `
 | :--- | :--- | :--- |
 | `-Colors @{ InvalidCommand = ... }` | `Red` | Color for commands not found on `PATH`, in `PSModulePath` manifests, or in the session |
 | `-HistorySearchFuzzy` | `$false` | Enable fuzzy/substring matching in history search |
+| `-AutoCaseCorrection` | `$true` | Enable Fish-style live visual auto-casing, 5-tier CWD-validated history priority, and inline completion fallback |
 | `-UnderlineValidPaths` | `$true` | Underline existing file and directory paths while typing |
 | `-EnableBracketedPaste` | `$true` | Enable bracketed paste and multi-line paste burst protection |
 | `-AutoIndent` | `$true` | Auto-indent open blocks on newline and outdent on `}` / `)` |
