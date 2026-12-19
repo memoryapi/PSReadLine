@@ -1335,6 +1335,12 @@ namespace Test
             int f2 = PSConsoleReadLine.FindBackwardPathComponentPoint(p3, f1);
             Assert.Equal("eza ", p3.Substring(0, f2));
 
+            string pFlake = "nix run nixpkgs#somepackage";
+            int fl1 = PSConsoleReadLine.FindBackwardPathComponentPoint(pFlake, pFlake.Length);
+            Assert.Equal("nix run nixpkgs#", pFlake.Substring(0, fl1));
+            int fl2 = PSConsoleReadLine.FindBackwardPathComponentPoint(pFlake, fl1);
+            Assert.Equal("nix run ", pFlake.Substring(0, fl2));
+
             // 2. Direct boundary checks (forward)
             string p4 = "nvim ~/.config/nixos/flake.nix";
             int n1 = PSConsoleReadLine.FindForwardPathComponentPoint(p4, 0);

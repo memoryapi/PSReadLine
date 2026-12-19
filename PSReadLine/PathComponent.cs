@@ -33,6 +33,7 @@ namespace Microsoft.PowerShell
                 case '"':
                 case ':':
                 case '@':
+                case '#':
                 case '|':
                 case ';':
                 case '<':
