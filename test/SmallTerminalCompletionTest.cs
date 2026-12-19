@@ -2877,5 +2877,149 @@ namespace Test
             sPaste.Add(enter);
             Assert.Equal("echo ", RunWithUndoBindings(sPaste.ToArray()));
         }
+
+        [Fact]
+        public void UnbracketedPasteBurst_CoalescesSingleAndMultiLineToOneUndoAndPreservesTypeAhead()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else if (c == '\n') list.Add(new ConsoleKeyInfo('\n', ConsoleKey.J, false, false, true));
+                    else if (c == '\t') list.Add(new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            var tab = new ConsoleKeyInfo('\t', ConsoleKey.Tab, false, false, false);
+            var ctrlZ = new ConsoleKeyInfo('\x1a', ConsoleKey.Z, false, false, true);
+            var ctrlY = new ConsoleKeyInfo('\x19', ConsoleKey.Y, false, false, true);
+
+            string RunBurstScenario(Collection<CompletionResult> completions, params ConsoleKeyInfo[] keys)
+            {
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var singleton = (PSConsoleReadLine)singletonField.GetValue(null);
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+                var origEditMode = PSConsoleReadLine.GetOptions().EditMode;
+                var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+                var origAutoPair = PSConsoleReadLine.GetOptions().AutoPair;
+                var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+                var origBracketed = PSConsoleReadLine.GetOptions().EnableBracketedPaste;
+
+                try
+                {
+                    var screen = new VirtualScreenConsole(80, 8);
+                    screen.Write("PS> ");
+                    foreach (var k in keys) screen.EnqueueKey(k);
+                    consoleField.SetValue(singleton, screen);
+                    mockField.SetValue(singleton, new FakeCompleter((input, cursor) =>
+                    {
+                        int spaceIdx = input.LastIndexOf(' ');
+                        int start = spaceIdx >= 0 ? spaceIdx + 1 : 0;
+                        return new CommandCompletion(completions, -1, start, cursor - start);
+                    }));
+
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                    {
+                        EditMode = EditMode.Emacs,
+                        AutoCaseCorrection = false,
+                        AutoPair = true,
+                        EnableBracketedPaste = true,
+                        PredictionSource = PredictionSource.None,
+                    });
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+z" }, PSConsoleReadLine.Undo, "Undo", "Undo");
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+y" }, PSConsoleReadLine.Redo, "Redo", "Redo");
+                    singleton._forceEnableUnbracketedPasteForTest = true;
+
+                    return PSConsoleReadLine.ReadLine(null, null, null);
+                }
+                finally
+                {
+                    singleton._forceEnableUnbracketedPasteForTest = false;
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                    {
+                        EditMode = origEditMode,
+                        AutoCaseCorrection = origAutoCase,
+                        AutoPair = origAutoPair,
+                        EnableBracketedPaste = origBracketed,
+                        PredictionSource = origPredictionSource,
+                    });
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+
+            var noCompletions = new Collection<CompletionResult>();
+
+            // 1. Single-line unbracketed paste with spaces ("echo hello world") undoes in ONE Ctrl+Z,
+            //    and Redo restores the entire pasted text in ONE Ctrl+Y.
+            var s1 = new List<ConsoleKeyInfo>();
+            s1.AddRange(KeysFor("echo hello world"));
+            s1.Add(ctrlZ);
+            s1.Add(enter);
+            Assert.Equal("", RunBurstScenario(noCompletions, s1.ToArray()));
+
+            var s1Redo = new List<ConsoleKeyInfo>();
+            s1Redo.AddRange(KeysFor("echo hello world"));
+            s1Redo.Add(ctrlZ);
+            s1Redo.Add(ctrlY);
+            s1Redo.Add(enter);
+            Assert.Equal("echo hello world", RunBurstScenario(noCompletions, s1Redo.ToArray()));
+
+            // 2. Multi-line unbracketed paste with CR + Tab + quotes/braces (AutoPair enabled!):
+            //    inserts cleanly without doubling '}' or '"', converts Tab to 4 spaces, and undoes in 1 Ctrl+Z.
+            var s2 = new List<ConsoleKeyInfo>();
+            s2.AddRange(KeysFor("if ($true) {\r\tWrite-Host \"hi\"\r}"));
+            s2.Add(enter);
+            Assert.Equal("if ($true) {\n    Write-Host \"hi\"\n}", RunBurstScenario(noCompletions, s2.ToArray()));
+
+            var s2Undo = new List<ConsoleKeyInfo>();
+            s2Undo.AddRange(KeysFor("if ($true) {\r\n\tWrite-Host \"hi\"\r\n}"));
+            s2Undo.Add(ctrlZ);
+            s2Undo.Add(enter);
+            Assert.Equal("", RunBurstScenario(noCompletions, s2Undo.ToArray()));
+
+            // 3. Fast type-ahead `ls<Enter>` executes cleanly instead of inserting a newline.
+            var s3 = new List<ConsoleKeyInfo>();
+            s3.AddRange(KeysFor("ls\r"));
+            Assert.Equal("ls", RunBurstScenario(noCompletions, s3.ToArray()));
+
+            // 4. Trailing Tab with no text after it still invokes Tab completion instead of inserting spaces.
+            var docMatch = new Collection<CompletionResult>
+            {
+                new CompletionResult("Documents", "Documents", CompletionResultType.ProviderContainer, "Documents")
+            };
+            var s4 = new List<ConsoleKeyInfo>();
+            s4.AddRange(KeysFor("cd doc"));
+            s4.Add(tab);
+            s4.Add(enter);
+            Assert.Equal("cd Documents" + System.IO.Path.DirectorySeparatorChar, RunBurstScenario(docMatch, s4.ToArray()));
+
+            // 5. Long paste containing AltGr characters (e.g. '\' with Ctrl+Alt on Nordic/European
+            //    keyboard layouts) stays a single atomic undo step and restores cleanly on Redo.
+            string longPrompt = @"I think 1b would probably work nicely here since currently the undo undoes only one character at a time it seems like? An agent created a document that covers the fish shells undo behavior. You can read it here `c:\Users\admin\.gemini\antigravity\brain\320b79d3-41b2-432b-bf17-c54a78c8768a\fish_undo_redo_and_paste_spec.md`.";
+            var sAltGrUndo = new List<ConsoleKeyInfo>(longPrompt.Length + 2);
+            foreach (char c in longPrompt)
+            {
+                bool isAltGr = c == '\\';
+                sAltGrUndo.Add(new ConsoleKeyInfo(c, 0, shift: false, alt: isAltGr, control: isAltGr));
+            }
+            sAltGrUndo.Add(ctrlZ);
+            sAltGrUndo.Add(enter);
+            Assert.Equal("", RunBurstScenario(noCompletions, sAltGrUndo.ToArray()));
+
+            var sAltGrRedo = new List<ConsoleKeyInfo>(sAltGrUndo.Count + 1);
+            sAltGrRedo.AddRange(sAltGrUndo.GetRange(0, sAltGrUndo.Count - 1));
+            sAltGrRedo.Add(ctrlY);
+            sAltGrRedo.Add(enter);
+            Assert.Equal(longPrompt, RunBurstScenario(noCompletions, sAltGrRedo.ToArray()));
+        }
     }
 }

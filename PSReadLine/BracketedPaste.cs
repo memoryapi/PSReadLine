@@ -163,6 +163,13 @@ namespace Microsoft.PowerShell
             pendingEndKeys.Clear();
         }
 
+        internal bool _forceEnableUnbracketedPasteForTest;
+
+        private bool HasQueuedKey()
+        {
+            return _queuedKeys.Count > 0 || _console.KeyAvailable;
+        }
+
         internal bool HasQueuedNonTabKey()
         {
             if (_queuedKeys.Count > 0)
@@ -180,43 +187,271 @@ namespace Microsoft.PowerShell
             return _console.KeyAvailable;
         }
 
-        private bool IsUnbracketedPasteBurst()
+        private bool IsUnbracketedPasteEnabled()
         {
-            return Options.EnableBracketedPaste
-                && !IsRunningCI(_console)
-                && (_queuedKeys.Count > 0 || _console.KeyAvailable);
-        }
-
-        /// <summary>
-        /// In unbracketed terminal paste bursts (such as Windows Terminal ConPTY without
-        /// ENABLE_VIRTUAL_TERMINAL_INPUT), prevent pasted Tab characters from invoking slow
-        /// completion and prevent pasted printable characters from firing custom scriptblock handlers.
-        /// </summary>
-        private bool TryHandleUnbracketedPasteKey(PSKeyInfo key)
-        {
-            if (!Options.EnableBracketedPaste || IsRunningCI(_console))
+            if (!Options.EnableBracketedPaste)
             {
                 return false;
             }
 
-            if (key == Keys.Tab && HasQueuedNonTabKey())
+            if (_forceEnableUnbracketedPasteForTest)
             {
-                Insert("    ");
                 return true;
             }
 
-            if (key.KeyChar >= ' ' &&
-                !key.Control &&
-                !key.Alt &&
-                (_queuedKeys.Count > 0 || _console.KeyAvailable) &&
-                _dispatchTable.TryGetValue(key, out var handler) &&
-                handler.ScriptBlock != null)
+            // Unix terminals natively support DECSET 2004 bracketed paste (\x1b[200~...\x1b[201~),
+            // which TryHandleBracketedPaste handles deterministically before this method runs.
+            // Only Windows ConPTY without ENABLE_VIRTUAL_TERMINAL_INPUT needs unbracketed burst
+            // coalescing; gating to Windows avoids ever interfering with Unix type-ahead.
+            return RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && !IsRunningCI(_console);
+        }
+
+        private bool IsUnbracketedPasteBurst()
+        {
+            return IsUnbracketedPasteEnabled() && HasQueuedKey();
+        }
+
+        private static bool IsUnbracketedPastePrintable(PSKeyInfo key)
+        {
+            if (key.KeyChar < ' ')
             {
-                SelfInsert(key.AsConsoleKeyInfo(), null);
+                return false;
+            }
+
+            // Keys.KeyInfoAsString already normalizes AltGr (Ctrl+Alt on non-US keyboards, e.g.
+            // '\', '@', '{', '}', '[', ']', '~', '$') and Shift into a single-char KeyStr while
+            // leaving PSKeyInfo.Control/Alt set from the raw Win32 modifiers. Checking KeyStr
+            // accepts AltGr characters cleanly without matching real Ctrl+/Alt+ shortcuts.
+            if (key.KeyStr.Length == 1)
+            {
                 return true;
             }
 
-            return false;
+            return string.Equals(key.KeyStr, "Spacebar", StringComparison.Ordinal) && !key.Control && !key.Alt;
+        }
+
+        private static bool IsUnbracketedPasteCR(PSKeyInfo key)
+        {
+            return key == Keys.Enter || key == Keys.CtrlM || key.KeyChar == '\r';
+        }
+
+        private static bool IsUnbracketedPasteLF(PSKeyInfo key)
+        {
+            return key == Keys.CtrlJ || key.KeyChar == '\n';
+        }
+
+        /// <summary>
+        /// In unbracketed terminal paste bursts (such as Windows Terminal ConPTY without
+        /// ENABLE_VIRTUAL_TERMINAL_INPUT), drain immediately-queued printable characters,
+        /// internal newlines, and indented Tabs into a single atomic <see cref="Insert(string)"/>
+        /// edit so pasting is a single undo step and never triggers premature line execution,
+        /// completion, auto-pair duplication, or custom scriptblock handlers mid-paste.
+        /// Strictly non-blocking: trailing Enter/Tab with no further pasteable text queued is
+        /// left in <see cref="_queuedKeys"/> so fast type-ahead executes or completes normally.
+        /// </summary>
+        private bool TryHandleUnbracketedPasteKey(PSKeyInfo key)
+        {
+            if (!IsUnbracketedPasteEnabled() || InViCommandMode() || !HasQueuedKey())
+            {
+                return false;
+            }
+
+            bool firstIsTab = key == Keys.Tab;
+            if (!firstIsTab && !IsUnbracketedPastePrintable(key))
+            {
+                return false;
+            }
+
+            var pasted = new StringBuilder();
+            int pendingTabs = 0;
+            int drainedExtra = 0;
+
+            if (firstIsTab)
+            {
+                pendingTabs = 1;
+            }
+            else
+            {
+                pasted.Append(key.KeyChar);
+            }
+
+            int TabsToRequeue() => (firstIsTab && pasted.Length == 0) ? pendingTabs - 1 : pendingTabs;
+
+            PSKeyInfo lookahead = null;
+
+            while (true)
+            {
+                if (lookahead == null && !HasQueuedKey())
+                {
+                    // When already mid-paste in a real console, allow a brief 1-4ms grace window
+                    // so ConPTY can flush the next buffer chunk of a long paste into the same edit.
+                    if (drainedExtra >= 1 && !IsRunningCI(_console))
+                    {
+                        for (int wait = 0; wait < 4 && !HasQueuedKey(); wait++)
+                        {
+                            Thread.Sleep(1);
+                        }
+                    }
+
+                    if (!HasQueuedKey())
+                    {
+                        break;
+                    }
+                }
+
+                PSKeyInfo next = lookahead ?? DequeueOrReadPasteKey();
+                lookahead = null;
+
+                if (next == Keys.Tab)
+                {
+                    pendingTabs++;
+                    continue;
+                }
+
+                if (IsUnbracketedPastePrintable(next))
+                {
+                    if (pendingTabs > 0)
+                    {
+                        for (int t = 0; t < pendingTabs; t++)
+                        {
+                            pasted.Append("    ");
+                        }
+                        drainedExtra += pendingTabs;
+                        pendingTabs = 0;
+                    }
+
+                    pasted.Append(next.KeyChar);
+                    drainedExtra++;
+                    continue;
+                }
+
+                if (IsUnbracketedPasteCR(next) || IsUnbracketedPasteLF(next))
+                {
+                    if (!HasQueuedKey())
+                    {
+                        // Trailing Enter/newline at the end of the queue: keep it queued so
+                        // fast type-ahead (`ls<Enter>`) executes instead of inserting a newline.
+                        RequeuePendingTabsAndKey(TabsToRequeue(), next);
+                        pendingTabs = 0;
+                        break;
+                    }
+
+                    PSKeyInfo afterNewline = DequeueOrReadPasteKey();
+                    if (IsUnbracketedPasteCR(next) && IsUnbracketedPasteLF(afterNewline))
+                    {
+                        if (!HasQueuedKey())
+                        {
+                            // Trailing CRLF at the end of a paste: keep Enter queued.
+                            RequeuePendingTabsAndKey(TabsToRequeue(), next);
+                            pendingTabs = 0;
+                            break;
+                        }
+
+                        // Consume the LF of CRLF and inspect the next key uniformly below.
+                        afterNewline = DequeueOrReadPasteKey();
+                    }
+
+                    // Internal newline followed by another queued key: only treat it as a pasted
+                    // newline if the following key is actually part of the paste (printable, Tab,
+                    // or another newline); otherwise stop and preserve normal key processing.
+                    if (IsUnbracketedPastePrintable(afterNewline) ||
+                        afterNewline == Keys.Tab ||
+                        IsUnbracketedPasteCR(afterNewline) ||
+                        IsUnbracketedPasteLF(afterNewline))
+                    {
+                        if (pendingTabs > 0)
+                        {
+                            for (int t = 0; t < pendingTabs; t++)
+                            {
+                                pasted.Append("    ");
+                            }
+                            drainedExtra += pendingTabs;
+                            pendingTabs = 0;
+                        }
+                        pasted.Append('\n');
+                        drainedExtra++;
+                        lookahead = afterNewline;
+                        continue;
+                    }
+
+                    RequeuePendingTabsAndKeys(TabsToRequeue(), next, afterNewline);
+                    pendingTabs = 0;
+                    break;
+                }
+
+                // Non-pasteable key (Ctrl/Alt/Arrow/Backspace/Escape): stop draining and re-queue.
+                RequeuePendingTabsAndKey(TabsToRequeue(), next);
+                pendingTabs = 0;
+                break;
+            }
+
+            if (pendingTabs > 0)
+            {
+                // Trailing Tab(s) with no pasteable text after them: preserve Tab completion.
+                RequeuePendingTabs(TabsToRequeue());
+                if (firstIsTab && pasted.Length == 0)
+                {
+                    return false;
+                }
+            }
+
+            if (drainedExtra == 0)
+            {
+                // Only the initial single printable char was seen (e.g. followed by Backspace or
+                // trailing Enter); fall through to normal SelfInsert/AutoPair/AutoCase handling.
+                return false;
+            }
+
+            string textToPaste = pasted.ToString();
+            if (_visualSelectionCommandCount > 0)
+            {
+                GetRegion(out var start, out var length);
+                Replace(start, length, textToPaste);
+            }
+            else
+            {
+                InsertUnbracketedPaste(textToPaste);
+            }
+
+            return true;
+        }
+
+        private void RequeuePendingTabs(int tabCount)
+        {
+            if (tabCount <= 0)
+            {
+                return;
+            }
+
+            var keys = new List<PSKeyInfo>(tabCount);
+            for (int i = 0; i < tabCount; i++)
+            {
+                keys.Add(Keys.Tab);
+            }
+            PrependQueuedKeys(keys);
+        }
+
+        private void RequeuePendingTabsAndKey(int tabCount, PSKeyInfo key)
+        {
+            var keys = new List<PSKeyInfo>(tabCount + 1);
+            for (int i = 0; i < tabCount; i++)
+            {
+                keys.Add(Keys.Tab);
+            }
+            keys.Add(key);
+            PrependQueuedKeys(keys);
+        }
+
+        private void RequeuePendingTabsAndKeys(int tabCount, PSKeyInfo first, PSKeyInfo second)
+        {
+            var keys = new List<PSKeyInfo>(tabCount + 2);
+            for (int i = 0; i < tabCount; i++)
+            {
+                keys.Add(Keys.Tab);
+            }
+            keys.Add(first);
+            keys.Add(second);
+            PrependQueuedKeys(keys);
         }
 
         /// <summary>

@@ -868,6 +868,7 @@ namespace Microsoft.PowerShell
             _undoEditIndex = 0;
             _editGroupStart = -1;
             _canCoalesceInsert = false;
+            _lastUnbracketedPasteTicks = 0;
             _current = 0;
             _mark = 0;
             _emphasisStart = -1;

@@ -27,9 +27,72 @@ namespace Microsoft.PowerShell
             }
         }
 
+        private long _lastUnbracketedPasteTicks;
+
+        /// <summary>
+        /// Insert an unbracketed terminal paste chunk. If another unbracketed paste chunk
+        /// arrived at the exact end of the previous one within a short window (e.g. ConPTY
+        /// splitting a large paste across multiple buffer flushes), coalesce them into one
+        /// single undoable <see cref="EditItemInsertString"/>.
+        /// </summary>
+        internal void InsertUnbracketedPaste(string text)
+        {
+            text = text.Replace("\r\n", "\n");
+            if (text.Length == 0)
+            {
+                _canCoalesceInsert = false;
+                return;
+            }
+
+            const long PasteChunkWindowMs = 60;
+            long now = Stopwatch.GetTimestamp();
+            long elapsedMs = _lastUnbracketedPasteTicks == 0
+                ? long.MaxValue
+                : (now - _lastUnbracketedPasteTicks) * 1000 / Stopwatch.Frequency;
+
+            bool coalesced = !InViEditMode()
+                && _editGroupStart < 0
+                && _searchHistoryCommandCount == 0
+                && elapsedMs <= PasteChunkWindowMs
+                && _undoEditIndex == _edits.Count
+                && _edits.Count > 0
+                && _edits[_edits.Count - 1] is EditItemInsertString prevPaste
+                && prevPaste.IsUnbracketedPasteChunk
+                && !prevPaste.Replaceable
+                && _current == prevPaste.EndPosition;
+
+            if (coalesced)
+            {
+                if (_statusIsErrorMessage)
+                {
+                    ClearStatusMessage(render: true);
+                }
+                ((EditItemInsertString)_edits[_edits.Count - 1]).AppendString(text);
+                _canCoalesceInsert = false;
+            }
+            else
+            {
+                SaveEditItem(EditItemInsertString.CreateUnbracketedPaste(text, _current));
+            }
+
+            _lastUnbracketedPasteTicks = now;
+
+            if (_current == _buffer.Length)
+            {
+                _buffer.Append(text);
+            }
+            else
+            {
+                _buffer.Insert(_current, text);
+            }
+            _current += text.Length;
+            Render();
+        }
+
         private void SaveEditItem(EditItem editItem)
         {
             _canCoalesceInsert = false;
+            _lastUnbracketedPasteTicks = 0;
 
             if (_statusIsErrorMessage)
             {
@@ -172,6 +235,7 @@ namespace Microsoft.PowerShell
                 edit.Undo();
                 _singleton._undoEditIndex--;
                 _singleton._canCoalesceInsert = false;
+                _singleton._lastUnbracketedPasteTicks = 0;
 
                 if (_singleton._options.EditMode == EditMode.Vi && _singleton._current >= _singleton._buffer.Length)
                 {
@@ -204,6 +268,7 @@ namespace Microsoft.PowerShell
                 }
                 _singleton._undoEditIndex++;
                 _singleton._canCoalesceInsert = false;
+                _singleton._lastUnbracketedPasteTicks = 0;
                 _singleton.Render();
             }
             else
@@ -261,8 +326,10 @@ namespace Microsoft.PowerShell
             private readonly string _insertedString;
             private readonly StringBuilder _coalescedText;
             private readonly int _insertStartPosition;
+            private readonly bool _isUnbracketedPasteChunk;
 
-            internal bool IsCoalescable => _coalescedText != null;
+            internal bool IsCoalescable => _coalescedText != null && !_isUnbracketedPasteChunk;
+            internal bool IsUnbracketedPasteChunk => _isUnbracketedPasteChunk;
             internal int InsertedLength => _coalescedText != null ? _coalescedText.Length : _insertedString.Length;
             internal int EndPosition => _insertStartPosition + InsertedLength;
             private string InsertedText => _coalescedText != null ? _coalescedText.ToString() : _insertedString;
@@ -280,6 +347,14 @@ namespace Microsoft.PowerShell
                 _insertStartPosition = position;
             }
 
+            private EditItemInsertString(string initialChunk, int position, bool isUnbracketedPasteChunk)
+            {
+                _coalescedText = new StringBuilder(initialChunk.Length + 32);
+                _coalescedText.Append(initialChunk);
+                _insertStartPosition = position;
+                _isUnbracketedPasteChunk = isUnbracketedPasteChunk;
+            }
+
             public static EditItem Create(string str, int position)
             {
                 return new EditItemInsertString(str, position);
@@ -290,10 +365,21 @@ namespace Microsoft.PowerShell
                 return new EditItemInsertString(firstChar, position);
             }
 
+            public static EditItemInsertString CreateUnbracketedPaste(string initialChunk, int position)
+            {
+                return new EditItemInsertString(initialChunk, position, isUnbracketedPasteChunk: true);
+            }
+
             internal void AppendChar(char c)
             {
                 Debug.Assert(_coalescedText != null, "AppendChar called on non-coalescable EditItemInsertString");
                 _coalescedText.Append(c);
+            }
+
+            internal void AppendString(string s)
+            {
+                Debug.Assert(_coalescedText != null, "AppendString called on non-coalescable EditItemInsertString");
+                _coalescedText.Append(s);
             }
 
             public override void Undo()
