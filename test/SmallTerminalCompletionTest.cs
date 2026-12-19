@@ -2105,6 +2105,122 @@ namespace Test
         }
 
         [Fact]
+        public void FishSpec_FiveTierPriorityMultilineHistoryAndUppercaseSnapBack()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            // 1. Last-segment disagreeing uppercase snap-back (Spec §7A).
+            Assert.False(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("cd downl", "cd Downloads/"));
+            Assert.True(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("cd downL", "cd Downloads/"));
+            Assert.True(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("Tru", "true "));
+            Assert.False(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("tru", "True "));
+            Assert.False(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("Echo downl", "echo Downloads/"));
+            Assert.False(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("Get-ps", "Get-PSDrive"));
+            Assert.False(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("cd Documents/pro", "cd Documents/Projects"));
+            Assert.True(PSConsoleReadLine.LastSegmentHasDisagreeingUppercase("cd Documents/prO", "cd Documents/Projects"));
+
+            // 2. Multiline history Pass 2 line matching (skips lines inside here-strings / quotes / comments).
+            string multi = "if ($true) {\n    Write-Host 'hello'\n}\n$s = @'\necho inside-here-string\n'@\necho outside-line";
+            Assert.True(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(multi, "Write-H", out string m1, out bool e1));
+            Assert.Equal("Write-Host 'hello'", m1);
+            Assert.True(e1);
+
+            Assert.True(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(multi, "echo out", out string m2, out bool e2));
+            Assert.Equal("echo outside-line", m2);
+            Assert.True(e2);
+
+            Assert.False(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(multi, "echo ins", out _, out _));
+
+            // 3. End-to-end 5-tier priority in ReadLine:
+            //    - Older exact-case history (`echo Hello`) beats newer case-insensitive history (`echo hello`) for `echo He`.
+            //    - Exact-case live completion (`blueman-adapters`) beats case-insensitive history (`BLUEMAN-OTHER`) for `blueman`.
+            //    - Case-insensitive history (`Get-PSDrive -Name C`) beats smart-case completion (`Get-PSDrive`) for `get-psdr`.
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 6));
+                PSConsoleReadLine.ClearHistory();
+
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "echo" });
+                testValidator.SetModuleCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Get-PSDrive" },
+                    "test-modules");
+                testValidator.SetPathCommandsForTest(
+                    new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "blueman-adapters" },
+                    "test-path");
+                validatorField.SetValue(singleton, testValidator);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+
+                // Tier 1 (older exact-case history) beats Tier 3 (newer case-insensitive history).
+                PSConsoleReadLine.AddToHistory("echo Hello");
+                PSConsoleReadLine.AddToHistory("echo hello");
+                var seq1 = new List<ConsoleKeyInfo>();
+                seq1.AddRange(KeysFor("echo He"));
+                seq1.Add(right);
+                seq1.Add(enter);
+                Assert.Equal("echo Hello", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq1.ToArray()));
+
+                // Tier 2 (exact-case live completion `blueman-adapters`) beats Tier 3 (case-insensitive history `BLUEMAN-OTHER`).
+                PSConsoleReadLine.ClearHistory();
+                PSConsoleReadLine.AddToHistory("BLUEMAN-OTHER");
+                var seq2 = new List<ConsoleKeyInfo>();
+                seq2.AddRange(KeysFor("blueman"));
+                seq2.Add(right);
+                seq2.Add(enter);
+                Assert.Equal("blueman-adapters", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq2.ToArray()));
+
+                // Tier 3 (case-insensitive history `Get-PSDrive -Name C`) beats Tier 4 (smart-case completion `Get-PSDrive`).
+                PSConsoleReadLine.ClearHistory();
+                PSConsoleReadLine.AddToHistory("Get-PSDrive -Name C");
+                var seq3 = new List<ConsoleKeyInfo>();
+                seq3.AddRange(KeysFor("get-psdr"));
+                seq3.Add(right);
+                seq3.Add(enter);
+                Assert.Equal("Get-PSDrive -Name C", RunMenuScenario(80, 6, "PS> ", new Collection<CompletionResult>(), out _, seq3.ToArray()));
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
+
+        [Fact]
         public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
         {
             static List<ConsoleKeyInfo> KeysFor(string s)

@@ -97,7 +97,9 @@ namespace Microsoft.PowerShell
 
             // 1. If an inline prediction is active and starts with the typed text case-insensitively,
             // overlay the prediction's prefix casing so the typed prefix and dimmed suffix match
-            // (e.g. `Get-` + dimmed `PSDrive` instead of `get-` + dimmed `PSDrive`).
+            // (e.g. `Get-` + dimmed `PSDrive`), UNLESS the user typed an uppercase character in the
+            // final segment that disagrees with the suggestion (Fish Spec §7A: `cd downL` / `Tru`
+            // snap back immediately while RightArrow still commits the full canonical suggestion).
             if (_prediction.ActiveView is PredictionInlineView inlineView && inlineView.HasActiveSuggestion)
             {
                 string suggestion = inlineView.SuggestionText;
@@ -105,7 +107,8 @@ namespace Microsoft.PowerShell
                     suggestion.Length > text.Length &&
                     suggestion.StartsWith(text, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!suggestion.StartsWith(text, StringComparison.Ordinal))
+                    if (!suggestion.StartsWith(text, StringComparison.Ordinal) &&
+                        !LastSegmentHasDisagreeingUppercase(text, suggestion))
                     {
                         _hasVisualAutoCaseOverride = true;
                         return suggestion.Substring(0, text.Length);
@@ -233,6 +236,44 @@ namespace Microsoft.PowerShell
             }
 
             return text;
+        }
+
+        internal static bool LastSegmentHasDisagreeingUppercase(string typedText, string suggestion)
+        {
+            if (string.IsNullOrEmpty(typedText) || string.IsNullOrEmpty(suggestion))
+            {
+                return false;
+            }
+
+            int end = typedText.Length - 1;
+            while (end >= 0 && char.IsWhiteSpace(typedText[end]))
+            {
+                end--;
+            }
+
+            if (end < 0)
+            {
+                return false;
+            }
+
+            int segStart = end;
+            while (segStart > 0 &&
+                   !char.IsWhiteSpace(typedText[segStart - 1]) &&
+                   typedText[segStart - 1] != '/' &&
+                   typedText[segStart - 1] != '\\')
+            {
+                segStart--;
+            }
+
+            for (int i = segStart; i <= end; i++)
+            {
+                if (char.IsUpper(typedText[i]) && i < suggestion.Length && typedText[i] != suggestion[i])
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void ApplyVisualCasingSpan(string originalText, int start, string casedSpan, ref char[] displayChars)
@@ -946,6 +987,13 @@ namespace Microsoft.PowerShell
             public readonly int TokenStart;
             public readonly bool NeedsQuoting;
             public readonly bool EscapeBrackets;
+
+            public bool IsExactCase(string userInput)
+            {
+                return !string.IsNullOrEmpty(DisplayText)
+                    && !string.IsNullOrEmpty(userInput)
+                    && DisplayText.StartsWith(userInput, StringComparison.Ordinal);
+            }
 
             public FallbackInlineSuggestion(
                 string displayText,

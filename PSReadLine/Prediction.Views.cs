@@ -87,25 +87,219 @@ namespace Microsoft.PowerShell
             /// to extract a partial pipeline or statement from a single-line or multiple-line
             /// history entry.
             /// </summary>
+            /// <summary>
+            /// Get one suggestion from history using Fish's two-pass case-tiered priority:
+            /// Pass 1 scans full entries for an exact-case prefix match (Tier 1), remembering the
+            /// most recent case-insensitive match (Tier 3) if none matches exact-case yet.
+            /// Pass 2 scans individual command-starting lines of multi-line history entries if
+            /// Pass 1 did not find an exact-case match.
+            /// </summary>
             protected string GetOneHistorySuggestion(string text)
             {
+                return GetOneHistorySuggestion(text, out _);
+            }
+
+            protected string GetOneHistorySuggestion(string text, out bool isExactCase)
+            {
+                isExactCase = false;
                 var history = _singleton._history;
                 var comparison = _singleton._options.HistoryStringComparison;
+                bool caseSensitiveOnly = comparison == StringComparison.Ordinal;
+                bool useTwoTier = _singleton.Options.AutoCaseCorrection && !caseSensitiveOnly;
 
+                string caseInsensitiveFallback = null;
+
+                // Pass 1: full single-line history entries (newest to oldest).
                 for (int index = history.Count - 1; index >= 0; index--)
                 {
                     var line = history[index].CommandLine.TrimEnd();
-                    if (line.Length > text.Length)
+                    if (line.Length <= text.Length || line.IndexOf('\n') != -1)
                     {
-                        bool isMultiLine = line.IndexOf('\n') != -1;
-                        if (!isMultiLine && line.StartsWith(text, comparison))
+                        continue;
+                    }
+
+                    if (line.StartsWith(text, StringComparison.Ordinal))
+                    {
+                        if (!IsHistorySuggestionValid(line))
+                        {
+                            continue;
+                        }
+
+                        isExactCase = true;
+                        return line;
+                    }
+
+                    if (!caseSensitiveOnly && line.StartsWith(text, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!IsHistorySuggestionValid(line))
+                        {
+                            continue;
+                        }
+
+                        if (!useTwoTier)
                         {
                             return line;
+                        }
+
+                        caseInsensitiveFallback ??= line;
+                    }
+                }
+
+                // Pass 2: individual command-starting lines from multi-line history entries.
+                if (useTwoTier && text.IndexOf('\n') == -1)
+                {
+                    for (int index = history.Count - 1; index >= 0; index--)
+                    {
+                        var full = history[index].CommandLine;
+                        if (full.IndexOf('\n') == -1)
+                        {
+                            continue;
+                        }
+
+                        if (TryMatchMultilineHistoryLine(full, text, out string matchedLine, out bool lineExactCase))
+                        {
+                            if (!IsHistorySuggestionValid(matchedLine))
+                            {
+                                continue;
+                            }
+
+                            if (lineExactCase)
+                            {
+                                isExactCase = true;
+                                return matchedLine;
+                            }
+
+                            caseInsensitiveFallback ??= matchedLine;
                         }
                     }
                 }
 
-                return null;
+                return caseInsensitiveFallback;
+            }
+
+            protected virtual bool IsHistorySuggestionValid(string candidateLine)
+            {
+                return true;
+            }
+
+            internal static bool TryMatchMultilineHistoryLine(
+                string multilineEntry,
+                string typedLine,
+                out string matchedLine,
+                out bool isExactCase)
+            {
+                matchedLine = null;
+                isExactCase = false;
+
+                if (string.IsNullOrEmpty(multilineEntry) || string.IsNullOrEmpty(typedLine))
+                {
+                    return false;
+                }
+
+                string ciCandidate = null;
+                int pos = 0;
+                int len = multilineEntry.Length;
+                bool inSingleQuote = false;
+                bool inDoubleQuote = false;
+                bool inHereSingle = false;
+                bool inHereDouble = false;
+
+                while (pos < len)
+                {
+                    int lineStart = pos;
+                    int nl = multilineEntry.IndexOf('\n', pos);
+                    int lineEnd = nl >= 0 ? nl : len;
+                    pos = nl >= 0 ? nl + 1 : len;
+
+                    int trimmedEnd = lineEnd;
+                    while (trimmedEnd > lineStart && (multilineEntry[trimmedEnd - 1] == '\r' || multilineEntry[trimmedEnd - 1] == ' ' || multilineEntry[trimmedEnd - 1] == '\t'))
+                    {
+                        trimmedEnd--;
+                    }
+
+                    bool startsInOpenQuoteOrHereString = inSingleQuote || inDoubleQuote || inHereSingle || inHereDouble;
+                    if (!startsInOpenQuoteOrHereString)
+                    {
+                        int contentStart = lineStart;
+                        while (contentStart < trimmedEnd && (multilineEntry[contentStart] == ' ' || multilineEntry[contentStart] == '\t'))
+                        {
+                            contentStart++;
+                        }
+
+                        int contentLen = trimmedEnd - contentStart;
+                        if (contentLen > typedLine.Length)
+                        {
+                            string candidate = multilineEntry.Substring(contentStart, contentLen);
+                            if (candidate[0] != '#' && candidate[0] != '}' && candidate[0] != ')')
+                            {
+                                if (candidate.StartsWith(typedLine, StringComparison.Ordinal))
+                                {
+                                    matchedLine = candidate;
+                                    isExactCase = true;
+                                    return true;
+                                }
+
+                                if (ciCandidate == null && candidate.StartsWith(typedLine, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    ciCandidate = candidate;
+                                }
+                            }
+                        }
+                    }
+
+                    // Update quote / here-string state across this line so subsequent lines inside
+                    // multi-line strings are never suggested as standalone commands.
+                    string rawLine = multilineEntry.Substring(lineStart, (lineEnd > lineStart && multilineEntry[lineEnd - 1] == '\r') ? lineEnd - lineStart - 1 : lineEnd - lineStart);
+                    if (inHereSingle)
+                    {
+                        if (rawLine == "'@") inHereSingle = false;
+                        continue;
+                    }
+                    if (inHereDouble)
+                    {
+                        if (rawLine == "\"@") inHereDouble = false;
+                        continue;
+                    }
+
+                    for (int i = 0; i < rawLine.Length; i++)
+                    {
+                        char c = rawLine[i];
+                        if (inSingleQuote)
+                        {
+                            if (c == '\'')
+                            {
+                                if (i + 1 < rawLine.Length && rawLine[i + 1] == '\'') i++;
+                                else inSingleQuote = false;
+                            }
+                        }
+                        else if (inDoubleQuote)
+                        {
+                            if (c == '`' && i + 1 < rawLine.Length) i++;
+                            else if (c == '"') inDoubleQuote = false;
+                        }
+                        else
+                        {
+                            if (c == '#') break;
+                            if (c == '`' && i + 1 < rawLine.Length) { i++; continue; }
+                            if (c == '@' && i + 1 < rawLine.Length && i + 2 == rawLine.Length)
+                            {
+                                if (rawLine[i + 1] == '\'') { inHereSingle = true; break; }
+                                if (rawLine[i + 1] == '"') { inHereDouble = true; break; }
+                            }
+                            if (c == '\'') inSingleQuote = true;
+                            else if (c == '"') inDoubleQuote = true;
+                        }
+                    }
+                }
+
+                if (ciCandidate != null)
+                {
+                    matchedLine = ciCandidate;
+                    isExactCase = false;
+                    return true;
+                }
+
+                return false;
             }
 
             /// <summary>
@@ -1252,6 +1446,15 @@ namespace Microsoft.PowerShell
         /// <summary>
         /// This type represents the inline view for prediction.
         /// </summary>
+        internal static bool TryMatchMultilineHistoryLineForTest(
+            string multilineEntry,
+            string typedLine,
+            out string matchedLine,
+            out bool isExactCase)
+        {
+            return PredictionViewBase.TryMatchMultilineHistoryLine(multilineEntry, typedLine, out matchedLine, out isExactCase);
+        }
+
         private class PredictionInlineView : PredictionViewBase
         {
             private Guid _predictorId;
@@ -1261,6 +1464,7 @@ namespace Microsoft.PowerShell
             private int _renderedLength;
             private bool _alreadyAccepted;
             private bool _isFallbackSuggestion;
+            private bool _historySuggestionIsExactCase;
             private FallbackInlineSuggestion? _fallbackSuggestion;
 
             internal string SuggestionText => _suggestionText;
@@ -1280,11 +1484,16 @@ namespace Microsoft.PowerShell
                     _inputText = userInput;
 
                     string currentSugText = null;
+                    bool currentSugExactCase = false;
+                    var prefixComparison = (_singleton.Options.AutoCaseCorrection && _historySuggestionIsExactCase)
+                        ? StringComparison.Ordinal
+                        : _singleton._options.HistoryStringComparison;
                     bool needToRefresh = _suggestionText == null
                         || _isFallbackSuggestion
+                        || (_singleton.Options.AutoCaseCorrection && !_historySuggestionIsExactCase && _predictorId == Guid.Empty)
                         || _suggestionText.Length <= userInput.Length
                         || _lastInputText.Length > userInput.Length
-                        || !_suggestionText.StartsWith(userInput, _singleton._options.HistoryStringComparison);
+                        || !_suggestionText.StartsWith(userInput, prefixComparison);
 
 
                     // The current suggestion was from history and it still applies to the new input. However, the plugin is in use,
@@ -1300,12 +1509,14 @@ namespace Microsoft.PowerShell
 
                         // We can reuse the current suggestion text for history to avoid an unnecessary search.
                         currentSugText = _suggestionText;
+                        currentSugExactCase = _historySuggestionIsExactCase;
                     }
 
                     if (needToRefresh)
                     {
                         _alreadyAccepted = false;
                         _isFallbackSuggestion = false;
+                        _historySuggestionIsExactCase = false;
                         _fallbackSuggestion = null;
                         _suggestionText = null;
                         _lastInputText = userInput;
@@ -1315,19 +1526,53 @@ namespace Microsoft.PowerShell
                             PredictInput();
                         }
 
+                        string historySug = null;
+                        bool historyExact = false;
                         if (UseHistory)
                         {
-                            _suggestionText = currentSugText ?? GetOneHistorySuggestion(userInput);
+                            if (currentSugText != null)
+                            {
+                                historySug = currentSugText;
+                                historyExact = currentSugExactCase;
+                            }
+                            else
+                            {
+                                historySug = GetOneHistorySuggestion(userInput, out historyExact);
+                            }
+
                             _predictorId = Guid.Empty;
                             _predictorSession = null;
                         }
 
-                        if (_suggestionText == null &&
-                            _singleton.TryGetFallbackInlineSuggestion(userInput, out var fallback))
+                        // Fish 5-tier priority:
+                        // 1. Exact-case History -> wins immediately (skip completion fallback).
+                        // 2. Exact-case Live Completion -> beats case-insensitive history.
+                        // 3. Case-insensitive History -> beats smart-case / case-insensitive completion.
+                        // 4-5. Smart-case / Case-insensitive Live Completion.
+                        if (historySug != null && historyExact)
                         {
-                            _suggestionText = fallback.DisplayText;
-                            _fallbackSuggestion = fallback;
-                            _isFallbackSuggestion = true;
+                            _suggestionText = historySug;
+                            _historySuggestionIsExactCase = true;
+                        }
+                        else if (_singleton.Options.AutoCaseCorrection &&
+                                 _singleton.TryGetFallbackInlineSuggestion(userInput, out var fallback))
+                        {
+                            if (fallback.IsExactCase(userInput) || historySug == null)
+                            {
+                                _suggestionText = fallback.DisplayText;
+                                _fallbackSuggestion = fallback;
+                                _isFallbackSuggestion = true;
+                            }
+                            else
+                            {
+                                _suggestionText = historySug;
+                                _historySuggestionIsExactCase = false;
+                            }
+                        }
+                        else if (historySug != null)
+                        {
+                            _suggestionText = historySug;
+                            _historySuggestionIsExactCase = historyExact;
                         }
                     }
                 }
@@ -1353,9 +1598,10 @@ namespace Microsoft.PowerShell
                             continue;
                         }
 
-                        if (hasHistorySuggestion &&
-                            item.Name != null &&
-                            item.Name.EndsWith(" (Fallback)", StringComparison.Ordinal))
+                        bool isFallbackPlugin = item.Name != null
+                            && item.Name.EndsWith(" (Fallback)", StringComparison.Ordinal);
+
+                        if (hasHistorySuggestion && isFallbackPlugin && _historySuggestionIsExactCase)
                         {
                             continue;
                         }
@@ -1366,10 +1612,20 @@ namespace Microsoft.PowerShell
                             if (sug.SuggestionText != null &&
                                 sug.SuggestionText.StartsWith(_inputText, _singleton._options.HistoryStringComparison))
                             {
+                                // A (Fallback) plugin can only overtake a Tier 3 case-insensitive history match
+                                // if the plugin's suggestion is a Tier 2 exact-case match.
+                                if (hasHistorySuggestion && isFallbackPlugin &&
+                                    !sug.SuggestionText.StartsWith(_inputText, StringComparison.Ordinal))
+                                {
+                                    index++;
+                                    continue;
+                                }
+
                                 _predictorId = item.Id;
                                 _predictorSession = item.Session;
                                 _suggestionText = sug.SuggestionText;
                                 _isFallbackSuggestion = false;
+                                _historySuggestionIsExactCase = false;
                                 _fallbackSuggestion = null;
 
                                 if (_predictorSession.HasValue)
@@ -1523,6 +1779,7 @@ namespace Microsoft.PowerShell
                 _predictorSession = null;
                 _alreadyAccepted = false;
                 _isFallbackSuggestion = false;
+                _historySuggestionIsExactCase = false;
                 _fallbackSuggestion = null;
                 _renderedLength = 0;
             }
