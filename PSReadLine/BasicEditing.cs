@@ -76,9 +76,12 @@ namespace Microsoft.PowerShell
 
             while (_singleton._undoEditIndex > 0)
             {
-                _singleton._edits[_singleton._undoEditIndex - 1].Undo();
+                var edit = _singleton._edits[_singleton._undoEditIndex - 1];
+                edit._cursorBeforeUndo = _singleton._current;
+                edit.Undo();
                 _singleton._undoEditIndex--;
             }
+            _singleton._canCoalesceInsert = false;
             _singleton.Render();
         }
 
@@ -106,6 +109,7 @@ namespace Microsoft.PowerShell
 
             _singleton._buffer.Clear(); // Clear so we don't actually run the input
             _singleton._current = 0; // If Render is called, _current must be correct.
+            _singleton._canCoalesceInsert = false;
             _singleton._currentHistoryIndex = _singleton._history.Count;
             _singleton._inputAccepted = true;
         }

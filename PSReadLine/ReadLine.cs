@@ -78,6 +78,7 @@ namespace Microsoft.PowerShell
         private List<EditItem> _edits;
         private int _editGroupStart;
         private int _undoEditIndex;
+        private bool _canCoalesceInsert;
         private int _mark;
         private bool _inputAccepted;
         private readonly Queue<PSKeyInfo> _queuedKeys;
@@ -866,6 +867,7 @@ namespace Microsoft.PowerShell
             _edits = new List<EditItem>();
             _undoEditIndex = 0;
             _editGroupStart = -1;
+            _canCoalesceInsert = false;
             _current = 0;
             _mark = 0;
             _emphasisStart = -1;

@@ -844,6 +844,7 @@ namespace Microsoft.PowerShell
                 _undoEditIndex = _history[_currentHistoryIndex]._undoEditIndex;
                 _editGroupStart = _history[_currentHistoryIndex]._editGroupStart;
             }
+            _canCoalesceInsert = false;
             _buffer.Clear();
             _buffer.Append(line);
 

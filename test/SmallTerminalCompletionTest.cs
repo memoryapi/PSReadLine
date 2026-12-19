@@ -2706,5 +2706,176 @@ namespace Test
                 consoleField.SetValue(singleton, origConsole);
             }
         }
+
+        [Fact]
+        public void FishUndoRedo_CoalescingSpaceBoundariesAndRedoCursorRestoration()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+            var ctrlZ = new ConsoleKeyInfo('\x1a', ConsoleKey.Z, false, false, true);
+            var ctrlY = new ConsoleKeyInfo('\x19', ConsoleKey.Y, false, false, true);
+            var left = new ConsoleKeyInfo('\0', ConsoleKey.LeftArrow, false, false, false);
+            var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+            var bs = new ConsoleKeyInfo('\b', ConsoleKey.Backspace, false, false, false);
+            var esc = new ConsoleKeyInfo('\x1b', ConsoleKey.Escape, false, false, false);
+
+            string RunWithUndoBindings(params ConsoleKeyInfo[] keys)
+            {
+                var singletonField = typeof(PSConsoleReadLine).GetField("_singleton", BindingFlags.Static | BindingFlags.NonPublic);
+                var consoleField = typeof(PSConsoleReadLine).GetField("_console", BindingFlags.Instance | BindingFlags.NonPublic);
+                var mockField = typeof(PSConsoleReadLine).GetField("_mockableMethods", BindingFlags.Instance | BindingFlags.NonPublic);
+                var singleton = singletonField.GetValue(null);
+                var origConsole = consoleField.GetValue(singleton);
+                var origMock = mockField.GetValue(singleton);
+                var origEditMode = PSConsoleReadLine.GetOptions().EditMode;
+                var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+                var origAutoPair = PSConsoleReadLine.GetOptions().AutoPair;
+                var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+
+                try
+                {
+                    var screen = new VirtualScreenConsole(80, 6);
+                    screen.Write("PS> ");
+                    foreach (var k in keys) screen.EnqueueKey(k);
+                    consoleField.SetValue(singleton, screen);
+                    mockField.SetValue(singleton, new FakeCompleter((_, _) =>
+                        new CommandCompletion(new Collection<CompletionResult>(), -1, 0, 0)));
+
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                    {
+                        EditMode = EditMode.Emacs,
+                        AutoCaseCorrection = false,
+                        AutoPair = false,
+                        PredictionSource = PredictionSource.None,
+                    });
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+z" }, PSConsoleReadLine.Undo, "Undo", "Undo");
+                    PSConsoleReadLine.SetKeyHandler(new[] { "Ctrl+y" }, PSConsoleReadLine.Redo, "Redo", "Redo");
+
+                    return PSConsoleReadLine.ReadLine(null, null, null);
+                }
+                finally
+                {
+                    PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                    {
+                        EditMode = origEditMode,
+                        AutoCaseCorrection = origAutoCase,
+                        AutoPair = origAutoPair,
+                        PredictionSource = origPredictionSource,
+                    });
+                    consoleField.SetValue(singleton, origConsole);
+                    mockField.SetValue(singleton, origMock);
+                }
+            }
+
+            // 1. Fish §3: `echo hello world` -> 3 steps: "echo", " hello", " world".
+            var s1 = new List<ConsoleKeyInfo>();
+            s1.AddRange(KeysFor("echo hello world"));
+            s1.Add(ctrlZ); // -> "echo hello"
+            s1.Add(enter);
+            Assert.Equal("echo hello", RunWithUndoBindings(s1.ToArray()));
+
+            var s2 = new List<ConsoleKeyInfo>();
+            s2.AddRange(KeysFor("echo hello world"));
+            s2.Add(ctrlZ); s2.Add(ctrlZ); // -> "echo"
+            s2.Add(enter);
+            Assert.Equal("echo", RunWithUndoBindings(s2.ToArray()));
+
+            var s3 = new List<ConsoleKeyInfo>();
+            s3.AddRange(KeysFor("echo hello world"));
+            s3.Add(ctrlZ); s3.Add(ctrlZ); s3.Add(ctrlZ); // -> ""
+            s3.Add(ctrlY); s3.Add(ctrlY); // -> "echo hello"
+            s3.Add(enter);
+            Assert.Equal("echo hello", RunWithUndoBindings(s3.ToArray()));
+
+            // 2. Trailing space: `echo hello ` -> ["echo", " hello", " "].
+            var sTrail = new List<ConsoleKeyInfo>();
+            sTrail.AddRange(KeysFor("echo hello "));
+            sTrail.Add(ctrlZ); // removes only trailing space -> "echo hello"
+            sTrail.Add(enter);
+            Assert.Equal("echo hello", RunWithUndoBindings(sTrail.ToArray()));
+
+            // 3. Multiple consecutive spaces: `echo   hi` -> ["echo", " ", " ", " hi"].
+            var sMultiSpace = new List<ConsoleKeyInfo>();
+            sMultiSpace.AddRange(KeysFor("echo   hi"));
+            sMultiSpace.Add(ctrlZ); // -> "echo  "
+            sMultiSpace.Add(ctrlZ); // -> "echo "
+            sMultiSpace.Add(enter);
+            Assert.Equal("echo ", RunWithUndoBindings(sMultiSpace.ToArray()));
+
+            // 4. Punctuation/paths without spaces coalesce into 1 step.
+            var sPath = new List<ConsoleKeyInfo>();
+            sPath.AddRange(KeysFor("cd/usr/local/bin"));
+            sPath.Add(ctrlZ); // -> ""
+            sPath.Add(enter);
+            Assert.Equal("", RunWithUndoBindings(sPath.ToArray()));
+
+            // 5. Typing after Undo/Redo always starts a fresh undo step.
+            var sAfterRedo = new List<ConsoleKeyInfo>();
+            sAfterRedo.AddRange(KeysFor("abc "));
+            sAfterRedo.Add(ctrlZ); sAfterRedo.Add(ctrlZ); // -> ""
+            sAfterRedo.Add(ctrlY); // -> "abc" (disarms coalescing)
+            sAfterRedo.AddRange(KeysFor("de")); // fresh step "de"
+            sAfterRedo.Add(ctrlZ); // removes only "de" -> "abc"
+            sAfterRedo.Add(enter);
+            Assert.Equal("abc", RunWithUndoBindings(sAfterRedo.ToArray()));
+
+            // 6. Moving cursor and typing elsewhere starts a new step; moving left+right back still coalesces.
+            var sMid = new List<ConsoleKeyInfo>();
+            sMid.AddRange(KeysFor("echo"));
+            sMid.Add(left); sMid.Add(left); // ec|ho
+            sMid.AddRange(KeysFor("xy"));
+            sMid.Add(ctrlZ); // removes "xy" -> "echo"
+            sMid.Add(enter);
+            Assert.Equal("echo", RunWithUndoBindings(sMid.ToArray()));
+
+            var sLeftRight = new List<ConsoleKeyInfo>();
+            sLeftRight.AddRange(KeysFor("echo"));
+            sLeftRight.Add(left); sLeftRight.Add(right);
+            sLeftRight.AddRange(KeysFor("x"));
+            sLeftRight.Add(ctrlZ); // removes whole "echox" -> ""
+            sLeftRight.Add(enter);
+            Assert.Equal("", RunWithUndoBindings(sLeftRight.ToArray()));
+
+            // 7. Fish §2: Redo restores cursor to where it was right BEFORE Undo (not end of edit).
+            var sRedoCursor = new List<ConsoleKeyInfo>();
+            sRedoCursor.AddRange(KeysFor("math 5 + 3"));
+            sRedoCursor.Add(left); // cursor right before '3' (index 9)
+            sRedoCursor.Add(ctrlZ); // removes " 3" -> "math 5 +"
+            sRedoCursor.Add(ctrlY); // restores "math 5 + 3" with cursor at index 9 (before '3')
+            sRedoCursor.AddRange(KeysFor("1")); // inserts '1' before '3' -> "math 5 + 13"
+            sRedoCursor.Add(enter);
+            Assert.Equal("math 5 + 13", RunWithUndoBindings(sRedoCursor.ToArray()));
+
+            // 8. Deletions never coalesce (each Backspace is its own undo step).
+            var sDel = new List<ConsoleKeyInfo>();
+            sDel.AddRange(KeysFor("abcd"));
+            sDel.Add(bs); sDel.Add(bs); // -> "ab"
+            sDel.Add(ctrlZ); // restores only 'c' -> "abc"
+            sDel.Add(enter);
+            Assert.Equal("abc", RunWithUndoBindings(sDel.ToArray()));
+
+            // 9. Bracketed paste (even 1 char or multi-word) never coalesces with typing before or after.
+            var sPaste = new List<ConsoleKeyInfo>();
+            sPaste.AddRange(KeysFor("echo "));
+            sPaste.Add(esc);
+            sPaste.AddRange(KeysFor("[200~hello world"));
+            sPaste.Add(esc);
+            sPaste.AddRange(KeysFor("[201~"));
+            sPaste.AddRange(KeysFor("tail"));
+            sPaste.Add(ctrlZ); // removes "tail"
+            sPaste.Add(ctrlZ); // removes "hello world" in 1 step -> "echo "
+            sPaste.Add(enter);
+            Assert.Equal("echo ", RunWithUndoBindings(sPaste.ToArray()));
+        }
     }
 }

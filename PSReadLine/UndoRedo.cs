@@ -5,6 +5,7 @@ Copyright (c) Microsoft Corporation.  All rights reserved.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Text;
 
 namespace Microsoft.PowerShell
 {
@@ -28,6 +29,8 @@ namespace Microsoft.PowerShell
 
         private void SaveEditItem(EditItem editItem)
         {
+            _canCoalesceInsert = false;
+
             if (_statusIsErrorMessage)
             {
                 // After an edit, clear the error message
@@ -59,6 +62,46 @@ namespace Microsoft.PowerShell
             _undoEditIndex = _edits.Count;
         }
 
+        /// <summary>
+        /// Save a single-character pure insertion using Fish's insertion-coalescing rules:
+        /// consecutive non-space characters typed at the end of the previous coalescable
+        /// insertion merge into the same undo step, while ASCII space starts a fresh step
+        /// that subsequent non-space characters attach to (e.g. "echo", " hello", " world").
+        /// Vi mode and explicit edit groups bypass coalescing to preserve modal/group undo.
+        /// </summary>
+        private void SaveCoalescableCharInsert(char c, int position)
+        {
+            bool allowCoalesce = !InViEditMode() && _editGroupStart < 0 && _searchHistoryCommandCount == 0;
+            if (allowCoalesce &&
+                _canCoalesceInsert &&
+                c != ' ' &&
+                _undoEditIndex == _edits.Count &&
+                _edits.Count > 0 &&
+                _edits[_edits.Count - 1] is EditItemInsertString prevInsert &&
+                prevInsert.IsCoalescable &&
+                !prevInsert.Replaceable &&
+                position == prevInsert.EndPosition)
+            {
+                if (_statusIsErrorMessage)
+                {
+                    ClearStatusMessage(render: true);
+                }
+
+                prevInsert.AppendChar(c);
+                return;
+            }
+
+            if (allowCoalesce)
+            {
+                SaveEditItem(EditItemInsertString.CreateCoalescable(c, position));
+                _canCoalesceInsert = true;
+            }
+            else
+            {
+                SaveEditItem(EditItemInsertChar.Create(c, position));
+            }
+        }
+
         private void StartEditGroup()
         {
             if (_editGroupStart != -1)
@@ -67,12 +110,15 @@ namespace Microsoft.PowerShell
                 throw new InvalidOperationException();
             }
 
+            _canCoalesceInsert = false;
             RemoveEditsAfterUndo();
             _editGroupStart = _edits.Count;
         }
 
         private void EndEditGroup(Action<ConsoleKeyInfo?, object> instigator = null, object instigatorArg = null)
         {
+            _canCoalesceInsert = false;
+
             // Remove the undone edits when closing an edit group, so the generated group
             // doesn't contain those edits that were already undone.
             RemoveEditsAfterUndo();
@@ -120,8 +166,12 @@ namespace Microsoft.PowerShell
                     // After an edit, clear the error message
                     _singleton.ClearStatusMessage(render: false);
                 }
-                _singleton._edits[_singleton._undoEditIndex - 1].Undo();
+
+                var edit = _singleton._edits[_singleton._undoEditIndex - 1];
+                edit._cursorBeforeUndo = _singleton._current;
+                edit.Undo();
                 _singleton._undoEditIndex--;
+                _singleton._canCoalesceInsert = false;
 
                 if (_singleton._options.EditMode == EditMode.Vi && _singleton._current >= _singleton._buffer.Length)
                 {
@@ -142,8 +192,18 @@ namespace Microsoft.PowerShell
         {
             if (_singleton._undoEditIndex < _singleton._edits.Count)
             {
-                _singleton._edits[_singleton._undoEditIndex].Redo();
+                var edit = _singleton._edits[_singleton._undoEditIndex];
+                edit.Redo();
+                if (edit._cursorBeforeUndo.HasValue)
+                {
+                    _singleton._current = Math.Max(0, Math.Min(edit._cursorBeforeUndo.Value, _singleton._buffer.Length));
+                }
+                if (_singleton._options.EditMode == EditMode.Vi && _singleton._current >= _singleton._buffer.Length)
+                {
+                    _singleton._current = Math.Max(0, _singleton._buffer.Length + ViEndOfLineFactor);
+                }
                 _singleton._undoEditIndex++;
+                _singleton._canCoalesceInsert = false;
                 _singleton.Render();
             }
             else
@@ -156,6 +216,7 @@ namespace Microsoft.PowerShell
         {
             public Action<ConsoleKeyInfo?, object> _instigator;
             public object _instigatorArg;
+            internal int? _cursorBeforeUndo;
 
             public abstract void Undo();
             public abstract void Redo();
@@ -188,21 +249,34 @@ namespace Microsoft.PowerShell
             public override void Redo()
             {
                 _singleton._buffer.Insert(_insertStartPosition, _insertedCharacter);
-                _singleton._current++;
+                _singleton._current = _insertStartPosition + 1;
             }
         }
 
-        [DebuggerDisplay("Insert '{_insertedString}' ({_insertStartPosition})")]
+        [DebuggerDisplay("Insert '{InsertedText}' ({_insertStartPosition})")]
         class EditItemInsertString : EditItem
         {
             // The string inserted tells us the length to delete on undo.
             // The contents of the string are only needed for redo.
             private readonly string _insertedString;
+            private readonly StringBuilder _coalescedText;
             private readonly int _insertStartPosition;
+
+            internal bool IsCoalescable => _coalescedText != null;
+            internal int InsertedLength => _coalescedText != null ? _coalescedText.Length : _insertedString.Length;
+            internal int EndPosition => _insertStartPosition + InsertedLength;
+            private string InsertedText => _coalescedText != null ? _coalescedText.ToString() : _insertedString;
 
             protected EditItemInsertString(string str, int position)
             {
                 _insertedString = str;
+                _insertStartPosition = position;
+            }
+
+            private EditItemInsertString(char firstChar, int position)
+            {
+                _coalescedText = new StringBuilder(16);
+                _coalescedText.Append(firstChar);
                 _insertStartPosition = position;
             }
 
@@ -211,18 +285,31 @@ namespace Microsoft.PowerShell
                 return new EditItemInsertString(str, position);
             }
 
+            public static EditItemInsertString CreateCoalescable(char firstChar, int position)
+            {
+                return new EditItemInsertString(firstChar, position);
+            }
+
+            internal void AppendChar(char c)
+            {
+                Debug.Assert(_coalescedText != null, "AppendChar called on non-coalescable EditItemInsertString");
+                _coalescedText.Append(c);
+            }
+
             public override void Undo()
             {
-                Debug.Assert(_singleton._buffer.ToString(_insertStartPosition, _insertedString.Length).Equals(_insertedString),
+                int len = InsertedLength;
+                Debug.Assert(_singleton._buffer.ToString(_insertStartPosition, len).Equals(InsertedText),
                     "Character to undo is not what it should be");
-                _singleton._buffer.Remove(_insertStartPosition, _insertedString.Length);
+                _singleton._buffer.Remove(_insertStartPosition, len);
                 _singleton._current = _insertStartPosition;
             }
 
             public override void Redo()
             {
-                _singleton._buffer.Insert(_insertStartPosition, _insertedString);
-                _singleton._current += _insertedString.Length;
+                string text = InsertedText;
+                _singleton._buffer.Insert(_insertStartPosition, text);
+                _singleton._current = _insertStartPosition + text.Length;
             }
         }
 

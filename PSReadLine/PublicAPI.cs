@@ -71,7 +71,14 @@ namespace Microsoft.PowerShell
         /// <param name="c">Character to insert</param>
         public static void Insert(char c)
         {
-            _singleton.SaveEditItem(EditItemInsertChar.Create(c, _singleton._current));
+            if (c == '\n')
+            {
+                _singleton.SaveEditItem(EditItemInsertChar.Create(c, _singleton._current));
+            }
+            else
+            {
+                _singleton.SaveCoalescableCharInsert(c, _singleton._current);
+            }
 
             // Use Append if possible because Insert at end makes StringBuilder quite slow.
             if (_singleton._current == _singleton._buffer.Length)
@@ -93,6 +100,11 @@ namespace Microsoft.PowerShell
         public static void Insert(string s)
         {
             s = s.Replace("\r\n", "\n");
+            if (s.Length == 0)
+            {
+                _singleton._canCoalesceInsert = false;
+                return;
+            }
             _singleton.SaveEditItem(EditItemInsertString.Create(s, _singleton._current));
 
             // Use Append if possible because Insert at end makes StringBuilder quite slow.

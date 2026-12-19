@@ -52,9 +52,12 @@ namespace Microsoft.PowerShell
             {
                 while (_singleton._undoEditIndex > 0)
                 {
-                    _singleton._edits[_singleton._undoEditIndex - 1].Undo();
+                    var edit = _singleton._edits[_singleton._undoEditIndex - 1];
+                    edit._cursorBeforeUndo = _singleton._current;
+                    edit.Undo();
                     _singleton._undoEditIndex--;
                 }
+                _singleton._canCoalesceInsert = false;
                 _singleton.Render();
             }
             else
