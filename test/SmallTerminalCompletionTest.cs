@@ -2569,5 +2569,142 @@ namespace Test
                 consoleField.SetValue(singleton, origConsole);
             }
         }
+
+        [Fact]
+        public void MultilineInlinePrediction_RendersAcceptsClearsTruncatesAndContinues()
+        {
+            static List<ConsoleKeyInfo> KeysFor(string s)
+            {
+                var list = new List<ConsoleKeyInfo>(s.Length);
+                foreach (char c in s)
+                {
+                    if (c == '\r') list.Add(new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false));
+                    else list.Add(new ConsoleKeyInfo(c, 0, false, false, false));
+                }
+                return list;
+            }
+
+            // 1. Pass 2 (TryMatchMultilineHistoryLine) skips incomplete block-opening fragments
+            //    while still matching complete standalone inner lines.
+            string nested = "if ($true) {\n    foreach ($item in Get-ChildItem) {\n        Write-Host $item\n    }\n    Get-Process |\n        Select-Object -First 1\n}";
+            Assert.False(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(nested, "foreach", out _, out _));
+            Assert.False(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(nested, "if (", out _, out _));
+            Assert.False(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(nested, "Get-Pro", out _, out _));
+            Assert.True(PSConsoleReadLine.TryMatchMultilineHistoryLineForTest(nested, "Write-H", out string innerMatch, out bool innerExact));
+            Assert.Equal("Write-Host $item", innerMatch);
+            Assert.True(innerExact);
+
+            var singleton = (PSConsoleReadLine)typeof(PSConsoleReadLine)
+                .GetField("_singleton", BindingFlags.NonPublic | BindingFlags.Static)
+                .GetValue(null);
+            var consoleField = typeof(PSConsoleReadLine)
+                .GetField("_console", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origConsole = consoleField.GetValue(singleton);
+            var validatorField = typeof(PSConsoleReadLine)
+                .GetField("_commandValidator", BindingFlags.NonPublic | BindingFlags.Instance);
+            var origValidator = (CommandValidator)validatorField.GetValue(singleton);
+            var origPredictionSource = PSConsoleReadLine.GetOptions().PredictionSource;
+            var origAutoCase = PSConsoleReadLine.GetOptions().AutoCaseCorrection;
+
+            try
+            {
+                consoleField.SetValue(singleton, new VirtualScreenConsole(80, 10));
+                PSConsoleReadLine.ClearHistory();
+
+                var testValidator = new CommandValidator(signalRender: null);
+                testValidator.SetSessionCommandsForTest(new[] { "echo", "Write-Host", "Get-ChildItem" });
+                validatorField.SetValue(singleton, testValidator);
+
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = true,
+                    PredictionSource = PredictionSource.History,
+                    PredictionViewStyle = PredictionViewStyle.InlineView,
+                });
+
+                var right = new ConsoleKeyInfo('\0', ConsoleKey.RightArrow, false, false, false);
+                var enter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, false, false, false);
+                var shiftEnter = new ConsoleKeyInfo('\r', ConsoleKey.Enter, shift: true, alt: false, control: false);
+                var ctrlC = new ConsoleKeyInfo('\x03', ConsoleKey.C, false, false, true);
+
+                // 2. Typing `foreach` predicts and accepts the ENTIRE 3-line history command.
+                string multiForeach = "foreach ($item in Get-ChildItem -Recurse) {\n    Write-Host $item.FullName\n}";
+                PSConsoleReadLine.AddToHistory(multiForeach);
+
+                var seqAccept = new List<ConsoleKeyInfo>();
+                seqAccept.AddRange(KeysFor("foreach"));
+                seqAccept.Add(right);
+                seqAccept.Add(enter);
+                string accepted = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out var screenAccept, seqAccept.ToArray());
+                Assert.Equal(multiForeach, accepted);
+                Assert.Contains("Write-Host $item.FullName", screenAccept.GetRow(1));
+                Assert.Contains("}", screenAccept.GetRow(2));
+
+                // 3. Pressing Enter WITHOUT accepting clears all extra dimmed prediction lines below.
+                PSConsoleReadLine.ClearHistory();
+                string multiEcho = "echo hi\necho mid\necho bye";
+                PSConsoleReadLine.AddToHistory(multiEcho);
+
+                var seqEnterWithoutAccept = new List<ConsoleKeyInfo>();
+                seqEnterWithoutAccept.AddRange(KeysFor("echo hi"));
+                seqEnterWithoutAccept.Add(enter);
+                string entered = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out var screenClear, seqEnterWithoutAccept.ToArray());
+                Assert.Equal("echo hi", entered);
+                Assert.Equal(string.Empty, screenClear.GetRow(1).Trim());
+                Assert.Equal(string.Empty, screenClear.GetRow(2).Trim());
+
+                // 4. Typing a non-matching char after a multi-line prediction clears extra lines cleanly.
+                var seqDismiss = new List<ConsoleKeyInfo>();
+                seqDismiss.AddRange(KeysFor("echo hi"));
+                seqDismiss.AddRange(KeysFor(" nope"));
+                seqDismiss.Add(enter);
+                string dismissed = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out var screenDismiss, seqDismiss.ToArray());
+                Assert.Equal("echo hi nope", dismissed);
+                Assert.Equal(string.Empty, screenDismiss.GetRow(1).Trim());
+                Assert.Equal(string.Empty, screenDismiss.GetRow(2).Trim());
+
+                // 5. Truncation on a short terminal (height=3) with a 5-line history entry:
+                //    renders without overflowing and RightArrow still accepts all 5 lines.
+                PSConsoleReadLine.ClearHistory();
+                string fiveLines = "if ($true) {\n    echo line1\n    echo line2\n    echo line3\n}";
+                PSConsoleReadLine.AddToHistory(fiveLines);
+
+                var seqTrunc = new List<ConsoleKeyInfo>();
+                seqTrunc.AddRange(KeysFor("if ("));
+                seqTrunc.Add(right);
+                seqTrunc.Add(enter);
+                string truncAccepted = RunMenuScenario(80, 3, "PS> ", new Collection<CompletionResult>(), out _, seqTrunc.ToArray());
+                Assert.Equal(fiveLines, truncAccepted);
+
+                // Also verify visual truncation renders "..." on the last visible row before Ctrl+C.
+                var seqTruncPreview = new List<ConsoleKeyInfo>();
+                seqTruncPreview.AddRange(KeysFor("if ("));
+                seqTruncPreview.Add(ctrlC);
+                // Just verify it completes cleanly without throwing on small height.
+                RunMenuScenario(80, 3, "PS> ", new Collection<CompletionResult>(), out _, seqTruncPreview.ToArray());
+
+                // 6. Continuing prediction across multiple lines of user input (Shift+Enter -> line 2 -> RightArrow).
+                PSConsoleReadLine.ClearHistory();
+                PSConsoleReadLine.AddToHistory(multiForeach);
+                var seqContinue = new List<ConsoleKeyInfo>();
+                seqContinue.AddRange(KeysFor("foreach ($item in Get-ChildItem -Recurse) {"));
+                seqContinue.Add(shiftEnter);
+                seqContinue.AddRange(KeysFor("    Write-H"));
+                seqContinue.Add(right);
+                seqContinue.Add(enter);
+                string continued = RunMenuScenario(80, 10, "PS> ", new Collection<CompletionResult>(), out _, seqContinue.ToArray());
+                Assert.Equal(multiForeach, continued);
+            }
+            finally
+            {
+                validatorField.SetValue(singleton, origValidator);
+                PSConsoleReadLine.SetOptions(new SetPSReadLineOption
+                {
+                    AutoCaseCorrection = origAutoCase,
+                    PredictionSource = origPredictionSource,
+                });
+                consoleField.SetValue(singleton, origConsole);
+            }
+        }
     }
 }

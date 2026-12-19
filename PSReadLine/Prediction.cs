@@ -493,7 +493,8 @@ namespace Microsoft.PowerShell
                     return;
                 }
 
-                if (!IsPredictionOn || string.IsNullOrWhiteSpace(userInput) || userInput.IndexOf('\n') != -1)
+                if (!IsPredictionOn || string.IsNullOrWhiteSpace(userInput) ||
+                    (userInput.IndexOf('\n') != -1 && ActiveView is not PredictionInlineView))
                 {
                     ActiveView.Reset();
                     return;

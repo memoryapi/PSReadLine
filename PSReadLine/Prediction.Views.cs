@@ -110,11 +110,16 @@ namespace Microsoft.PowerShell
                 string caseInsensitiveFallback = null;
                 int validationBudget = 24;
 
-                // Pass 1: full single-line history entries (newest to oldest).
+                // Pass 1: full history entries (single-line and multi-line, newest to oldest).
                 for (int index = history.Count - 1; index >= 0; index--)
                 {
                     var line = history[index].CommandLine.TrimEnd();
-                    if (line.Length <= text.Length || line.IndexOf('\n') != -1)
+                    if (line.IndexOf('\r') != -1)
+                    {
+                        line = line.Replace("\r\n", "\n").Replace('\r', '\n');
+                    }
+
+                    if (line.Length <= text.Length)
                     {
                         continue;
                     }
@@ -243,7 +248,8 @@ namespace Microsoft.PowerShell
                         if (contentLen > typedLine.Length)
                         {
                             string candidate = multilineEntry.Substring(contentStart, contentLen);
-                            if (candidate[0] != '#' && candidate[0] != '}' && candidate[0] != ')')
+                            if (candidate[0] != '#' && candidate[0] != '}' && candidate[0] != ')' &&
+                                !IsIncompleteLineFragment(candidate))
                             {
                                 if (candidate.StartsWith(typedLine, StringComparison.Ordinal))
                                 {
@@ -313,6 +319,104 @@ namespace Microsoft.PowerShell
                 }
 
                 return false;
+            }
+
+            /// <summary>
+            /// Returns true if a single line extracted from a multi-line history entry is an
+            /// incomplete syntax fragment (unclosed brace/paren/bracket/quote, or trailing line
+            /// continuation such as <c>{</c>, <c>`</c>, <c>|</c>, <c>&amp;&amp;</c>, <c>||</c>)
+            /// that should not be suggested on its own without the rest of its block.
+            /// </summary>
+            private static bool IsIncompleteLineFragment(string candidate)
+            {
+                bool inSingle = false;
+                bool inDouble = false;
+                int braceDepth = 0;
+                int parenDepth = 0;
+                int bracketDepth = 0;
+                char lastSignificant = '\0';
+
+                for (int i = 0; i < candidate.Length; i++)
+                {
+                    char c = candidate[i];
+                    if (inSingle)
+                    {
+                        if (c == '\'')
+                        {
+                            if (i + 1 < candidate.Length && candidate[i + 1] == '\'')
+                            {
+                                i++;
+                            }
+                            else
+                            {
+                                inSingle = false;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (inDouble)
+                    {
+                        if (c == '`' && i + 1 < candidate.Length)
+                        {
+                            i++;
+                        }
+                        else if (c == '"')
+                        {
+                            inDouble = false;
+                        }
+                        continue;
+                    }
+
+                    if (c == '#')
+                    {
+                        break;
+                    }
+
+                    if (c == '`')
+                    {
+                        if (i + 1 < candidate.Length)
+                        {
+                            i++;
+                            lastSignificant = candidate[i];
+                            continue;
+                        }
+                        return true;
+                    }
+
+                    if (c == '\'')
+                    {
+                        inSingle = true;
+                        lastSignificant = c;
+                        continue;
+                    }
+
+                    if (c == '"')
+                    {
+                        inDouble = true;
+                        lastSignificant = c;
+                        continue;
+                    }
+
+                    if (c == '{') braceDepth++;
+                    else if (c == '}' && braceDepth > 0) braceDepth--;
+                    else if (c == '(') parenDepth++;
+                    else if (c == ')' && parenDepth > 0) parenDepth--;
+                    else if (c == '[') bracketDepth++;
+                    else if (c == ']' && bracketDepth > 0) bracketDepth--;
+
+                    if (!char.IsWhiteSpace(c))
+                    {
+                        lastSignificant = c;
+                    }
+                }
+
+                if (inSingle || inDouble || braceDepth > 0 || parenDepth > 0 || bracketDepth > 0)
+                {
+                    return true;
+                }
+
+                return lastSignificant == '|' || lastSignificant == '&' || lastSignificant == '`';
             }
 
             /// <summary>
@@ -1475,6 +1579,7 @@ namespace Microsoft.PowerShell
             private string _suggestionText;
             private string _lastInputText;
             private int _renderedLength;
+            private int _renderedExtraPhysicalLines = -1;
             private bool _alreadyAccepted;
             private bool _isFallbackSuggestion;
             private bool _historySuggestionIsExactCase;
@@ -1539,7 +1644,7 @@ namespace Microsoft.PowerShell
                         _suggestionText = null;
                         _lastInputText = userInput;
 
-                        if (UsePlugin)
+                        if (UsePlugin && userInput.IndexOf('\n') == -1)
                         {
                             PredictInput();
                         }
@@ -1672,8 +1777,15 @@ namespace Microsoft.PowerShell
                     return;
                 }
 
+                _renderedExtraPhysicalLines = -1;
                 int inputLength = _inputText.Length;
                 int totalLength = _suggestionText.Length;
+
+                if (_suggestionText.IndexOf('\n', inputLength) != -1)
+                {
+                    RenderMultilineSuggestion(consoleBufferLines, ref currentLogicalLine, inputLength);
+                    return;
+                }
 
                 // Get the maximum buffer cells that could be available to the current command line.
                 int maxBufferCells = _singleton._console.BufferHeight * _singleton._console.BufferWidth - _singleton._initialX;
@@ -1729,6 +1841,381 @@ namespace Microsoft.PowerShell
                 currentLineBuffer.Append(VTColorUtils.AnsiReset);
             }
 
+            private void RenderMultilineSuggestion(
+                List<StringBuilder> consoleBufferLines,
+                ref int currentLogicalLine,
+                int inputLength)
+            {
+                IConsole console = _singleton._console;
+                int bufferWidth = console.BufferWidth;
+                int bufferHeight = console.BufferHeight;
+                if (bufferWidth <= 0 || bufferHeight <= 0 || _singleton._initialY < 0)
+                {
+                    _renderedLength = 0;
+                    _renderedExtraPhysicalLines = -1;
+                    return;
+                }
+
+                int inputPhysicalLines = 0;
+                int x = 0;
+                int lenLastPhysicalLine = 0;
+                for (int i = 0; i <= currentLogicalLine; i++)
+                {
+                    int startX = i == 0 ? _singleton._initialX : 0;
+                    MeasureBufferLine(consoleBufferLines[i], startX, bufferWidth, out int lineRows, out x, out lenLastPhysicalLine);
+                    inputPhysicalLines += lineRows;
+                }
+
+                if (inputPhysicalLines > bufferHeight)
+                {
+                    _renderedLength = 0;
+                    _renderedExtraPhysicalLines = -1;
+                    return;
+                }
+
+                int maxTotalPhysicalLines = bufferHeight;
+                int usedPhysicalLines = inputPhysicalLines;
+                int extraPhysicalLines = 0;
+                string predColor = _singleton._options._inlinePredictionColor;
+                string contPrompt = _singleton.Options.ContinuationPrompt ?? string.Empty;
+                bool renderedAnything = false;
+
+                int pos = inputLength;
+                int totalLen = _suggestionText.Length;
+                bool isFirstSegment = true;
+
+                while (pos <= totalLen)
+                {
+                    int nl = pos < totalLen ? _suggestionText.IndexOf('\n', pos) : -1;
+                    int segEnd = nl >= 0 ? nl : totalLen;
+                    int segLen = segEnd - pos;
+                    if (segLen > 0 && _suggestionText[pos + segLen - 1] == '\r')
+                    {
+                        segLen--;
+                    }
+
+                    bool hasMoreSegments = nl >= 0;
+
+                    if (isFirstSegment)
+                    {
+                        isFirstSegment = false;
+                        if (segLen > 0 || (hasMoreSegments && usedPhysicalLines >= maxTotalPhysicalLines))
+                        {
+                            StringBuilder lineBuf = consoleBufferLines[currentLogicalLine];
+                            if (TryAppendMultilineSegment(
+                                lineBuf,
+                                _suggestionText,
+                                pos,
+                                segLen,
+                                predColor,
+                                bufferWidth,
+                                maxTotalPhysicalLines,
+                                hasMoreSegments,
+                                ref x,
+                                ref lenLastPhysicalLine,
+                                ref usedPhysicalLines,
+                                ref extraPhysicalLines,
+                                out bool truncated))
+                            {
+                                renderedAnything = true;
+                            }
+
+                            if (truncated)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (usedPhysicalLines + 1 > maxTotalPhysicalLines)
+                        {
+                            break;
+                        }
+
+                        // Pre-measure continuation prompt on the new logical line to verify it fits.
+                        int newX = 0;
+                        int newLenLast = 0;
+                        int newRows = usedPhysicalLines + 1;
+                        for (int ci = 0; ci < contPrompt.Length; ci++)
+                        {
+                            StepDisplayChar(contPrompt[ci], bufferWidth, ref newX, ref newLenLast, ref newRows);
+                        }
+
+                        if (newRows > maxTotalPhysicalLines)
+                        {
+                            break;
+                        }
+
+                        StringBuilder nextBuf = NextBufferLine(consoleBufferLines, ref currentLogicalLine);
+                        extraPhysicalLines += newRows - usedPhysicalLines;
+                        usedPhysicalLines = newRows;
+                        x = newX;
+                        lenLastPhysicalLine = newLenLast;
+
+                        if (contPrompt.Length > 0)
+                        {
+                            nextBuf.Append(VTColorUtils.AnsiReset)
+                                   .Append(predColor)
+                                   .Append(contPrompt)
+                                   .Append(VTColorUtils.AnsiReset);
+                            renderedAnything = true;
+                        }
+
+                        if (segLen > 0 || (hasMoreSegments && usedPhysicalLines >= maxTotalPhysicalLines))
+                        {
+                            if (TryAppendMultilineSegment(
+                                nextBuf,
+                                _suggestionText,
+                                pos,
+                                segLen,
+                                predColor,
+                                bufferWidth,
+                                maxTotalPhysicalLines,
+                                hasMoreSegments,
+                                ref x,
+                                ref lenLastPhysicalLine,
+                                ref usedPhysicalLines,
+                                ref extraPhysicalLines,
+                                out bool truncated))
+                            {
+                                renderedAnything = true;
+                            }
+
+                            if (truncated)
+                            {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!hasMoreSegments)
+                    {
+                        break;
+                    }
+
+                    pos = nl + 1;
+                }
+
+                if (renderedAnything)
+                {
+                    _renderedLength = totalLen;
+                    _renderedExtraPhysicalLines = extraPhysicalLines;
+                }
+                else
+                {
+                    _renderedLength = 0;
+                    _renderedExtraPhysicalLines = -1;
+                }
+            }
+
+            private static void MeasureBufferLine(
+                StringBuilder line,
+                int startX,
+                int bufferWidth,
+                out int physicalLines,
+                out int x,
+                out int lenLastPhysicalLine)
+            {
+                x = startX;
+                physicalLines = 1;
+                lenLastPhysicalLine = 0;
+
+                for (int i = 0; i < line.Length; i++)
+                {
+                    char c = line[i];
+                    if (c == 0x1b && (i + 1) < line.Length && line[i + 1] == '[')
+                    {
+                        i += 2;
+                        while (i < line.Length && line[i] != 'm')
+                        {
+                            i++;
+                        }
+                        continue;
+                    }
+
+                    StepDisplayChar(c, bufferWidth, ref x, ref lenLastPhysicalLine, ref physicalLines);
+                }
+            }
+
+            private static void StepDisplayChar(
+                char c,
+                int bufferWidth,
+                ref int x,
+                ref int lenLastPhysicalLine,
+                ref int rows)
+            {
+                int size = LengthInBufferCells(c);
+                if (x == 0 && lenLastPhysicalLine > 0)
+                {
+                    rows++;
+                    lenLastPhysicalLine = 0;
+                }
+
+                x += size;
+                lenLastPhysicalLine += size;
+
+                if (x == bufferWidth)
+                {
+                    x = 0;
+                }
+                else if (x > bufferWidth)
+                {
+                    x = size;
+                    rows++;
+                    lenLastPhysicalLine = size;
+                }
+            }
+
+            private static void StepSuggestionChar(
+                char c,
+                int bufferWidth,
+                ref int x,
+                ref int lenLastPhysicalLine,
+                ref int rows)
+            {
+                if (c == '\r')
+                {
+                    return;
+                }
+
+                if (char.IsControl(c))
+                {
+                    StepDisplayChar('^', bufferWidth, ref x, ref lenLastPhysicalLine, ref rows);
+                    StepDisplayChar((char)('@' + c), bufferWidth, ref x, ref lenLastPhysicalLine, ref rows);
+                }
+                else
+                {
+                    StepDisplayChar(c, bufferWidth, ref x, ref lenLastPhysicalLine, ref rows);
+                }
+            }
+
+            private static void AppendSuggestionSlice(StringBuilder sb, string text, int start, int length)
+            {
+                for (int i = 0; i < length; i++)
+                {
+                    char c = text[start + i];
+                    if (c == '\r')
+                    {
+                        continue;
+                    }
+
+                    if (char.IsControl(c))
+                    {
+                        sb.Append('^').Append((char)('@' + c));
+                    }
+                    else
+                    {
+                        sb.Append(c);
+                    }
+                }
+            }
+
+            private static bool TryAppendMultilineSegment(
+                StringBuilder targetBuf,
+                string text,
+                int segStart,
+                int segLen,
+                string predColor,
+                int bufferWidth,
+                int maxTotalPhysicalLines,
+                bool hasMoreSegments,
+                ref int x,
+                ref int lenLastPhysicalLine,
+                ref int usedPhysicalLines,
+                ref int extraPhysicalLines,
+                out bool truncated)
+            {
+                truncated = false;
+
+                // Fast path: check whether the whole segment fits without needing ellipsis.
+                int simX = x;
+                int simLenLast = lenLastPhysicalLine;
+                int simRows = usedPhysicalLines;
+                for (int i = 0; i < segLen; i++)
+                {
+                    StepSuggestionChar(text[segStart + i], bufferWidth, ref simX, ref simLenLast, ref simRows);
+                    if (simRows > maxTotalPhysicalLines)
+                    {
+                        break;
+                    }
+                }
+
+                if (simRows <= maxTotalPhysicalLines && (!hasMoreSegments || simRows < maxTotalPhysicalLines))
+                {
+                    if (segLen == 0)
+                    {
+                        return false;
+                    }
+
+                    targetBuf.Append(VTColorUtils.AnsiReset).Append(predColor);
+                    AppendSuggestionSlice(targetBuf, text, segStart, segLen);
+                    targetBuf.Append(VTColorUtils.AnsiReset);
+
+                    extraPhysicalLines += simRows - usedPhysicalLines;
+                    usedPhysicalLines = simRows;
+                    x = simX;
+                    lenLastPhysicalLine = simLenLast;
+                    return true;
+                }
+
+                // Truncated path: find the longest prefix of this segment that still leaves room for "...".
+                truncated = true;
+                int curX = x;
+                int curLenLast = lenLastPhysicalLine;
+                int curRows = usedPhysicalLines;
+
+                int bestLen = -1;
+                int bestX = x;
+                int bestLenLast = lenLastPhysicalLine;
+                int bestRows = usedPhysicalLines;
+
+                void CheckEllipsisFit(int prefixLen, int px, int plenLast, int prows)
+                {
+                    int ex = px;
+                    int elenLast = plenLast;
+                    int erows = prows;
+                    StepDisplayChar('.', bufferWidth, ref ex, ref elenLast, ref erows);
+                    StepDisplayChar('.', bufferWidth, ref ex, ref elenLast, ref erows);
+                    StepDisplayChar('.', bufferWidth, ref ex, ref elenLast, ref erows);
+                    if (erows <= maxTotalPhysicalLines)
+                    {
+                        bestLen = prefixLen;
+                        bestX = ex;
+                        bestLenLast = elenLast;
+                        bestRows = erows;
+                    }
+                }
+
+                CheckEllipsisFit(0, curX, curLenLast, curRows);
+                for (int i = 0; i < segLen; i++)
+                {
+                    StepSuggestionChar(text[segStart + i], bufferWidth, ref curX, ref curLenLast, ref curRows);
+                    if (curRows > maxTotalPhysicalLines)
+                    {
+                        break;
+                    }
+
+                    CheckEllipsisFit(i + 1, curX, curLenLast, curRows);
+                }
+
+                if (bestLen < 0)
+                {
+                    return false;
+                }
+
+                targetBuf.Append(VTColorUtils.AnsiReset).Append(predColor);
+                AppendSuggestionSlice(targetBuf, text, segStart, bestLen);
+                targetBuf.Append("...");
+                targetBuf.Append(VTColorUtils.AnsiReset);
+
+                extraPhysicalLines += bestRows - usedPhysicalLines;
+                usedPhysicalLines = bestRows;
+                x = bestX;
+                lenLastPhysicalLine = bestLenLast;
+                return true;
+            }
+
             internal override void OnSuggestionAccepted()
             {
                 if (_alreadyAccepted)
@@ -1773,16 +2260,28 @@ namespace Microsoft.PowerShell
                         _singleton.WriteBlankRestOfLine(left, top);
                     }
 
-                    int bufferWidth = console.BufferWidth;
-                    int columns = LengthInBufferCells(_suggestionText, inputLen, _renderedLength);
-
-                    int remainingLenInCells = bufferWidth - left;
-                    columns -= remainingLenInCells;
-                    if (columns > 0)
+                    if (_renderedExtraPhysicalLines >= 0)
                     {
-                        int extra = columns % bufferWidth > 0 ? 1 : 0;
-                        int count = columns / bufferWidth + extra;
-                        _singleton.WriteBlankLines(top + 1, count);
+                        int maxCount = console.BufferHeight - (top + 1);
+                        int count = Math.Min(_renderedExtraPhysicalLines, maxCount);
+                        if (count > 0)
+                        {
+                            _singleton.WriteBlankLines(top + 1, count);
+                        }
+                    }
+                    else
+                    {
+                        int bufferWidth = console.BufferWidth;
+                        int columns = LengthInBufferCells(_suggestionText, inputLen, _renderedLength);
+
+                        int remainingLenInCells = bufferWidth - left;
+                        columns -= remainingLenInCells;
+                        if (columns > 0)
+                        {
+                            int extra = columns % bufferWidth > 0 ? 1 : 0;
+                            int count = columns / bufferWidth + extra;
+                            _singleton.WriteBlankLines(top + 1, count);
+                        }
                     }
                 }
 
@@ -1800,6 +2299,7 @@ namespace Microsoft.PowerShell
                 _historySuggestionIsExactCase = false;
                 _fallbackSuggestion = null;
                 _renderedLength = 0;
+                _renderedExtraPhysicalLines = -1;
             }
 
             /// <summary>
