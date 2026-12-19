@@ -108,6 +108,7 @@ namespace Microsoft.PowerShell
                 bool useTwoTier = _singleton.Options.AutoCaseCorrection && !caseSensitiveOnly;
 
                 string caseInsensitiveFallback = null;
+                int validationBudget = 24;
 
                 // Pass 1: full single-line history entries (newest to oldest).
                 for (int index = history.Count - 1; index >= 0; index--)
@@ -120,9 +121,13 @@ namespace Microsoft.PowerShell
 
                     if (line.StartsWith(text, StringComparison.Ordinal))
                     {
-                        if (!IsHistorySuggestionValid(line))
+                        if (validationBudget > 0)
                         {
-                            continue;
+                            validationBudget--;
+                            if (!IsHistorySuggestionValid(line))
+                            {
+                                continue;
+                            }
                         }
 
                         isExactCase = true;
@@ -131,9 +136,13 @@ namespace Microsoft.PowerShell
 
                     if (!caseSensitiveOnly && line.StartsWith(text, StringComparison.OrdinalIgnoreCase))
                     {
-                        if (!IsHistorySuggestionValid(line))
+                        if (validationBudget > 0)
                         {
-                            continue;
+                            validationBudget--;
+                            if (!IsHistorySuggestionValid(line))
+                            {
+                                continue;
+                            }
                         }
 
                         if (!useTwoTier)
@@ -158,9 +167,13 @@ namespace Microsoft.PowerShell
 
                         if (TryMatchMultilineHistoryLine(full, text, out string matchedLine, out bool lineExactCase))
                         {
-                            if (!IsHistorySuggestionValid(matchedLine))
+                            if (validationBudget > 0)
                             {
-                                continue;
+                                validationBudget--;
+                                if (!IsHistorySuggestionValid(matchedLine))
+                                {
+                                    continue;
+                                }
                             }
 
                             if (lineExactCase)
@@ -1476,6 +1489,11 @@ namespace Microsoft.PowerShell
             }
 
             internal override bool HasActiveSuggestion => _suggestionText != null;
+
+            protected override bool IsHistorySuggestionValid(string candidateLine)
+            {
+                return _singleton.IsHistorySuggestionValidForCwd(candidateLine);
+            }
 
             internal override void GetSuggestion(string userInput)
             {

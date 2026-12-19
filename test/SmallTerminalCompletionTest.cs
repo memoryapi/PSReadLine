@@ -2221,6 +2221,54 @@ namespace Test
         }
 
         [Fact]
+        public void FishSpec_HistoryValidationAgainstCwdAndCommands()
+        {
+            string cwd = System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetTempPath(), "psrl-hist-val-test"));
+            string docsDir = System.IO.Path.GetFullPath(System.IO.Path.Combine(cwd, "Documents"));
+            string notesFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(cwd, "notes.txt"));
+            string subFile = System.IO.Path.GetFullPath(System.IO.Path.Combine(docsDir, "todo.md"));
+
+            var existingDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { cwd, docsDir };
+            var existingPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { cwd, docsDir, notesFile, subFile };
+            var knownCmds = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "nvim", "cat", "rm", "mpv", "echo", "mkdir", "head" };
+
+            bool Valid(string cmd) => PSConsoleReadLine.IsHistorySuggestionValidCore(
+                cmd,
+                cwd,
+                commandExists: c => knownCmds.Contains(c),
+                dirExists: d => existingDirs.Contains(System.IO.Path.GetFullPath(d)),
+                pathExists: p => existingPaths.Contains(System.IO.Path.GetFullPath(p)));
+
+            // `cd` into existing different directory -> valid.
+            Assert.True(Valid("cd Documents"));
+            Assert.True(Valid("Set-Location Documents"));
+
+            // `cd` into non-existent directory -> rejected.
+            Assert.False(Valid("cd MissingDir"));
+
+            // `cd` into the directory we are already in -> rejected.
+            Assert.False(Valid("cd ."));
+            Assert.False(Valid($"cd '{cwd}'"));
+
+            // File-reading command with existing file -> valid; missing file -> rejected.
+            Assert.True(Valid("nvim notes.txt"));
+            Assert.True(Valid("nvim Documents/todo.md"));
+            Assert.False(Valid("nvim missing.txt"));
+            Assert.False(Valid("cat Documents/gone.md"));
+
+            // Wildcards, URLs, numeric flags, non-command statements, and creator/echo commands remain valid.
+            Assert.True(Valid("rm *"));
+            Assert.True(Valid("mpv https://example.com/video.mp4"));
+            Assert.True(Valid("head -n 20 notes.txt"));
+            Assert.True(Valid("echo missing-file.txt"));
+            Assert.True(Valid("mkdir brand-new-dir"));
+            Assert.True(Valid("if ($true) { Write-Host hi }"));
+
+            // Command that no longer exists -> rejected.
+            Assert.False(Valid("deleted-tool --flag"));
+        }
+
+        [Fact]
         public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
         {
             static List<ConsoleKeyInfo> KeysFor(string s)

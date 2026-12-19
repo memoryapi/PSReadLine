@@ -97,6 +97,39 @@ namespace Microsoft.PowerShell
         internal int PathCacheCount => _pathLookupCache.Count;
         internal int ExistingPathCacheCount => _existingPathCache.Count;
         internal int PendingCommandCount => _pendingCommands.Count;
+        internal bool AreIndexesReady => _pathCommandIndex != null && _moduleCommandIndex != null;
+
+        internal bool IsKnownCommandFast(string commandName, EngineIntrinsics engineIntrinsics)
+        {
+            if (string.IsNullOrEmpty(commandName))
+            {
+                return true;
+            }
+
+            EnsureSessionCommandIndex(engineIntrinsics);
+
+            if (_sessionCommandIndex != null && _sessionCommandIndex.TryGetExact(commandName, out _))
+            {
+                return true;
+            }
+
+            if (_moduleCommandIndex != null && _moduleCommandIndex.TryGetExact(commandName, out _))
+            {
+                return true;
+            }
+
+            if (_pathCommandIndex != null && _pathCommandIndex.TryGetExact(commandName, out _))
+            {
+                return true;
+            }
+
+            if (_psCommandCache.TryGetValue(commandName, out var entry) && _clockTicks() < entry.ExpiresAtTicks)
+            {
+                return entry.IsValid;
+            }
+
+            return false;
+        }
 
         internal void OnNewPrompt()
         {

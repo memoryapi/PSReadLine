@@ -33,6 +33,26 @@ namespace Microsoft.PowerShell
         private readonly Dictionary<string, AutoCaseCommandParams> _autoCaseParamCache =
             new Dictionary<string, AutoCaseCommandParams>(StringComparer.OrdinalIgnoreCase);
 
+        private readonly Dictionary<string, bool> _historyValidationCache =
+            new Dictionary<string, bool>(StringComparer.Ordinal);
+        private string _historyValidationCwd;
+        private const int MaxHistoryValidationCacheEntries = 128;
+
+        private static readonly HashSet<string> s_fileReadingCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "nvim", "vim", "vi", "nano", "code", "cat", "bat", "Get-Content", "gc", "mpv",
+            "ls", "ll", "la", "l", "eza", "tree", "Get-ChildItem", "gci", "Get-Item", "gi",
+            "Get-ItemProperty", "gp", "rm", "Remove-Item", "ri", "del", "cp", "Copy-Item",
+            "mv", "Move-Item", "less", "head", "tail", "file", "chmod", "chown", "stat",
+            "du", "tar", "unzip", "7z", "open", "xdg-open", "Start-Process"
+        };
+
+        private static readonly HashSet<string> s_skipPathValidationCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "echo", "Write-Host", "Write-Output", "mkdir", "md", "New-Item", "ni", "touch",
+            "exit", "return", "throw", "Start-Sleep", "sleep", "git", "jj", "rg", "grep", "fd"
+        };
+
         private static HashSet<string> BuildCommonParameterNames()
         {
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -75,6 +95,8 @@ namespace Microsoft.PowerShell
             _hasVisualAutoCaseOverride = false;
             _suppressVisualAutoCase = false;
             _autoCaseDirCache.Clear();
+            _historyValidationCache.Clear();
+            _historyValidationCwd = null;
         }
 
         /// <summary>
@@ -1645,6 +1667,348 @@ namespace Microsoft.PowerShell
             }
 
             return bestExactCase ?? bestAnyCase;
+        }
+
+        /// <summary>
+        /// Validates a history suggestion candidate against the current working directory
+        /// (Fish Spec §4.2-4.5): rejects `cd` into a non-existent or already-current directory,
+        /// rejects commands that no longer exist, and rejects stale path arguments that don't
+        /// exist relative to CWD.
+        /// </summary>
+        internal bool IsHistorySuggestionValidForCwd(string candidateLine)
+        {
+            if (!Options.AutoCaseCorrection || string.IsNullOrWhiteSpace(candidateLine))
+            {
+                return true;
+            }
+
+            string cwd = GetLocalFileSystemDirectoryForAutoCase();
+            if (string.IsNullOrEmpty(cwd))
+            {
+                return true;
+            }
+
+            if (!string.Equals(_historyValidationCwd, cwd, StringComparison.Ordinal))
+            {
+                _historyValidationCache.Clear();
+                _historyValidationCwd = cwd;
+            }
+
+            if (_historyValidationCache.TryGetValue(candidateLine, out bool cached))
+            {
+                return cached;
+            }
+
+            bool valid = IsHistorySuggestionValidCore(
+                candidateLine,
+                cwd,
+                commandExists: (_commandValidator != null && _commandValidator.AreIndexesReady)
+                    ? (Func<string, bool>)(cmd =>
+                        CommandValidator.IsFileSystemPathCommand(cmd)
+                            ? _commandValidator.IsValidFileSystemPath(cmd, cwd, DateTime.UtcNow.Ticks)
+                            : _commandValidator.IsKnownCommandFast(cmd, _engineIntrinsics))
+                    : null,
+                dirExists: Directory.Exists,
+                pathExists: static p => File.Exists(p) || Directory.Exists(p));
+
+            if (_historyValidationCache.Count >= MaxHistoryValidationCacheEntries)
+            {
+                _historyValidationCache.Clear();
+            }
+            _historyValidationCache[candidateLine] = valid;
+            return valid;
+        }
+
+        internal static bool IsHistorySuggestionValidCore(
+            string candidateLine,
+            string cwd,
+            Func<string, bool> commandExists,
+            Func<string, bool> dirExists,
+            Func<string, bool> pathExists)
+        {
+            if (string.IsNullOrWhiteSpace(candidateLine) || string.IsNullOrEmpty(cwd))
+            {
+                return true;
+            }
+
+            ScriptBlockAst ast;
+            try
+            {
+                ast = Parser.ParseInput(candidateLine, out _, out _);
+            }
+            catch
+            {
+                return true;
+            }
+
+            var statements = ast?.EndBlock?.Statements;
+            if (statements == null || statements.Count == 0)
+            {
+                return true;
+            }
+
+            // Non-command statements (e.g. `if (...)`, `function foo`, `$x = 1`) are always accepted.
+            if (statements[0] is not PipelineAst firstPipe ||
+                firstPipe.PipelineElements == null ||
+                firstPipe.PipelineElements.Count == 0 ||
+                firstPipe.PipelineElements[0] is not CommandAst cmdAst)
+            {
+                return true;
+            }
+
+            string cmdName = cmdAst.GetCommandName();
+            if (string.IsNullOrEmpty(cmdName))
+            {
+                return true;
+            }
+
+            // Special `cd` / `Set-Location` validation: target must exist and not be the current directory.
+            if (IsDirectoryOnlyCommand(cmdName))
+            {
+                return ValidateCdHistoryCommand(cmdAst, cwd, dirExists);
+            }
+
+            // Command existence check (only when command indexes are ready).
+            if (commandExists != null && !commandExists(cmdName))
+            {
+                return false;
+            }
+
+            // Required path validation (skip commands that create files or print freeform text).
+            if (s_skipPathValidationCommands.Contains(cmdName))
+            {
+                return true;
+            }
+
+            bool isFileReader = s_fileReadingCommands.Contains(cmdName);
+            var elements = cmdAst.CommandElements;
+            for (int i = 1; i < elements.Count; i++)
+            {
+                if (elements[i] is not StringConstantExpressionAst argAst)
+                {
+                    continue;
+                }
+
+                if (argAst.StringConstantType != StringConstantType.BareWord &&
+                    argAst.StringConstantType != StringConstantType.SingleQuoted &&
+                    argAst.StringConstantType != StringConstantType.DoubleQuoted)
+                {
+                    continue;
+                }
+
+                string val = argAst.Value;
+                if (string.IsNullOrEmpty(val) ||
+                    (argAst.StringConstantType == StringConstantType.BareWord && val[0] == '-') ||
+                    val.IndexOf('*') >= 0 ||
+                    val.IndexOf('?') >= 0)
+                {
+                    continue;
+                }
+
+                // Skip URLs (http://, https://, file://, ssh://).
+                if (val.Contains("://", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                bool looksLikeExplicitPath = val.IndexOf('/') >= 0
+                    || val.IndexOf('\\') >= 0
+                    || val == "~"
+                    || val == "."
+                    || val == "..";
+
+                // For non-file-reader commands, only validate arguments that explicitly look like filesystem paths.
+                if (!looksLikeExplicitPath && !isFileReader)
+                {
+                    continue;
+                }
+
+                // For file-reader commands, skip obvious non-path tokens (like pure numbers e.g. `head -n 10`).
+                if (!looksLikeExplicitPath && i > 1 && elements[i - 1] is CommandParameterAst prevParam)
+                {
+                    string pn = prevParam.ParameterName;
+                    if (!string.Equals(pn, "Path", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(pn, "LiteralPath", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+
+                if (!ValidateHistoryPathArgument(val, cwd, pathExists))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool ValidateCdHistoryCommand(CommandAst cmdAst, string cwd, Func<string, bool> dirExists)
+        {
+            var elements = cmdAst.CommandElements;
+            if (elements == null || elements.Count <= 1)
+            {
+                return true;
+            }
+
+            string targetArg = null;
+            for (int i = 1; i < elements.Count; i++)
+            {
+                if (elements[i] is CommandParameterAst paramAst)
+                {
+                    if (paramAst.Argument is StringConstantExpressionAst paramVal)
+                    {
+                        targetArg = paramVal.Value;
+                        break;
+                    }
+                    continue;
+                }
+
+                if (elements[i] is StringConstantExpressionAst argAst)
+                {
+                    string val = argAst.Value;
+                    if (argAst.StringConstantType == StringConstantType.BareWord &&
+                        (val == "-" || val.StartsWith("--", StringComparison.Ordinal)))
+                    {
+                        return true;
+                    }
+
+                    targetArg = val;
+                    break;
+                }
+
+                // Dynamic expression (`cd $dir`): cannot statically invalidate.
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(targetArg) || targetArg.IndexOf('*') >= 0 || targetArg.IndexOf('?') >= 0)
+            {
+                return true;
+            }
+
+            if (!TryResolveHistoryPath(targetArg, cwd, out string resolved))
+            {
+                return false;
+            }
+
+            bool exists = dirExists(resolved);
+            if (!exists && targetArg.IndexOf('`') >= 0)
+            {
+                string unescaped = WildcardPattern.Unescape(targetArg);
+                if (TryResolveHistoryPath(unescaped, cwd, out string unescapedResolved) && dirExists(unescapedResolved))
+                {
+                    resolved = unescapedResolved;
+                    exists = true;
+                }
+            }
+
+            if (!exists)
+            {
+                return false;
+            }
+
+            // Never suggest `cd` into the directory we are already in.
+            var pathCmp = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            string normResolved = NormalizeDirPathForCompare(resolved);
+            string normCwd = NormalizeDirPathForCompare(cwd);
+            return !string.Equals(normResolved, normCwd, pathCmp);
+        }
+
+        private static bool ValidateHistoryPathArgument(string rawArg, string cwd, Func<string, bool> pathExists)
+        {
+            if (rawArg == "." || rawArg == "./" || rawArg == ".\\")
+            {
+                return true;
+            }
+
+            if (rawArg == ".." || rawArg == "../" || rawArg == "..\\")
+            {
+                try
+                {
+                    string trimmed = cwd.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    return Directory.GetParent(trimmed) != null;
+                }
+                catch
+                {
+                    return true;
+                }
+            }
+
+            if (!TryResolveHistoryPath(rawArg, cwd, out string resolved))
+            {
+                return false;
+            }
+
+            if (pathExists(resolved))
+            {
+                return true;
+            }
+
+            if (rawArg.IndexOf('`') >= 0)
+            {
+                string unescaped = WildcardPattern.Unescape(rawArg);
+                if (TryResolveHistoryPath(unescaped, cwd, out string unescapedResolved) && pathExists(unescapedResolved))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool TryResolveHistoryPath(string rawPath, string cwd, out string fullPath)
+        {
+            fullPath = null;
+            try
+            {
+                string expanded = rawPath;
+                if (expanded == "~")
+                {
+                    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (string.IsNullOrEmpty(home)) return false;
+                    expanded = home;
+                }
+                else if (expanded.Length >= 2 && expanded[0] == '~' && (expanded[1] == '/' || expanded[1] == '\\'))
+                {
+                    string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                    if (string.IsNullOrEmpty(home)) return false;
+                    expanded = Path.Combine(home, expanded.Substring(2));
+                }
+
+                string combined = Path.IsPathRooted(expanded)
+                    ? expanded
+                    : Path.Combine(cwd, expanded);
+
+                fullPath = Path.GetFullPath(combined);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string NormalizeDirPathForCompare(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+            {
+                return path;
+            }
+
+            string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            // Preserve root like `/` or `C:` -> `C:\`.
+            if (trimmed.Length == 0)
+            {
+                return path.Substring(0, 1);
+            }
+            if (trimmed.Length == 2 && trimmed[1] == ':')
+            {
+                return trimmed + Path.DirectorySeparatorChar;
+            }
+
+            return trimmed;
         }
 
         private static bool IsCommandNameArgumentPosition(CommandAst cmdAst, int elementIndex)
