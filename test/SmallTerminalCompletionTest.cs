@@ -2410,6 +2410,75 @@ namespace Test
         }
 
         [Fact]
+        public void FishSpec_CdUniqueDirectoryChainDescentAndGuards()
+        {
+            string root = "/home/user";
+            string src = System.IO.Path.Combine(root, "src");
+            string main = System.IO.Path.Combine(src, "main");
+            string java = System.IO.Path.Combine(main, "java");
+            string singleFileDir = System.IO.Path.Combine(root, "onlyfile");
+            string symParent = System.IO.Path.Combine(root, "symparent");
+
+            PSConsoleReadLine.AutoCaseDirEntry[] FakeDir(string dir)
+            {
+                if (dir == root)
+                {
+                    var arr = new[]
+                    {
+                        new PSConsoleReadLine.AutoCaseDirEntry("onlyfile", true),
+                        new PSConsoleReadLine.AutoCaseDirEntry("src", true),
+                        new PSConsoleReadLine.AutoCaseDirEntry("symparent", true),
+                    };
+                    Array.Sort(arr, static (a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+                    return arr;
+                }
+                if (dir == src)
+                {
+                    // Hidden `.gitkeep` + single non-hidden directory `main` -> descends into `main/`.
+                    return new[]
+                    {
+                        new PSConsoleReadLine.AutoCaseDirEntry(".gitkeep", false),
+                        new PSConsoleReadLine.AutoCaseDirEntry("main", true),
+                    };
+                }
+                if (dir == main)
+                {
+                    return new[] { new PSConsoleReadLine.AutoCaseDirEntry("java", true) };
+                }
+                if (dir == java)
+                {
+                    // 2 non-hidden entries -> stops descending here.
+                    return new[]
+                    {
+                        new PSConsoleReadLine.AutoCaseDirEntry("App.java", false),
+                        new PSConsoleReadLine.AutoCaseDirEntry("Util.java", false),
+                    };
+                }
+                if (dir == singleFileDir)
+                {
+                    // Sole entry is a file, not a directory -> stops at `onlyfile/`.
+                    return new[] { new PSConsoleReadLine.AutoCaseDirEntry("README.md", false) };
+                }
+                if (dir == symParent)
+                {
+                    // Sole child is a symlink/reparse point -> stops at `symparent/`.
+                    return new[] { new PSConsoleReadLine.AutoCaseDirEntry("loop", true, isReparsePoint: true) };
+                }
+                return null;
+            }
+
+            // `cd sr` descends unique chain to `src/main/java/`.
+            Assert.Equal("src/main/java/", PSConsoleReadLine.TryGetPathSuggestionCore("sr", root, directoriesOnly: true, '/', FakeDir));
+
+            // Non-`cd` command (`directoriesOnly: false`) does NOT descend.
+            Assert.Equal("src/", PSConsoleReadLine.TryGetPathSuggestionCore("sr", root, directoriesOnly: false, '/', FakeDir));
+
+            // Stops when sole child is a file or symlink/reparse point.
+            Assert.Equal("onlyfile/", PSConsoleReadLine.TryGetPathSuggestionCore("only", root, directoriesOnly: true, '/', FakeDir));
+            Assert.Equal("symparent/", PSConsoleReadLine.TryGetPathSuggestionCore("sym", root, directoriesOnly: true, '/', FakeDir));
+        }
+
+        [Fact]
         public void PredictionFallback_EndToEndAcceptNeverRunCommandsAndHistoryPriority()
         {
             static List<ConsoleKeyInfo> KeysFor(string s)

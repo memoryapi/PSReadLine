@@ -85,11 +85,13 @@ namespace Microsoft.PowerShell
         {
             public readonly string Name;
             public readonly bool IsDirectory;
+            public readonly bool IsReparsePoint;
 
-            public AutoCaseDirEntry(string name, bool isDirectory)
+            public AutoCaseDirEntry(string name, bool isDirectory, bool isReparsePoint = false)
             {
                 Name = name;
                 IsDirectory = isDirectory;
+                IsReparsePoint = isReparsePoint;
             }
         }
 
@@ -985,7 +987,8 @@ namespace Microsoft.PowerShell
                         if (!string.IsNullOrEmpty(name))
                         {
                             bool isDir = (fsInfo.Attributes & FileAttributes.Directory) != 0;
-                            list.Add(new AutoCaseDirEntry(name, isDir));
+                            bool isReparse = (fsInfo.Attributes & FileAttributes.ReparsePoint) != 0;
+                            list.Add(new AutoCaseDirEntry(name, isDir, isReparse));
                         }
                     }
 
@@ -2795,9 +2798,81 @@ namespace Microsoft.PowerShell
             if (chosen.Value.IsDirectory)
             {
                 prefixBuilder.Append(dirSeparator);
+
+                // Fish Spec §5E: for `cd`, descend automatically while a directory contains
+                // exactly one non-hidden entry and that entry is itself a non-symlink directory.
+                if (directoriesOnly && !chosen.Value.IsReparsePoint)
+                {
+                    DescendUniqueDirectoryChain(
+                        prefixBuilder,
+                        Path.Combine(currentDir, chosen.Value.Name),
+                        dirSeparator,
+                        getDirEntries);
+                }
             }
 
             return prefixBuilder.ToString();
+        }
+
+        private const int MaxUniqueDescentDepth = 8;
+
+        private static void DescendUniqueDirectoryChain(
+            System.Text.StringBuilder prefixBuilder,
+            string startDir,
+            char dirSeparator,
+            Func<string, AutoCaseDirEntry[]> getDirEntries)
+        {
+            var visited = new HashSet<string>(
+                RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                    ? StringComparer.OrdinalIgnoreCase
+                    : StringComparer.Ordinal);
+            visited.Add(startDir);
+
+            string current = startDir;
+            for (int depth = 0; depth < MaxUniqueDescentDepth; depth++)
+            {
+                var children = getDirEntries(current);
+                if (children == null || children.Length == 0)
+                {
+                    return;
+                }
+
+                AutoCaseDirEntry? soleEntry = null;
+                for (int i = 0; i < children.Length; i++)
+                {
+                    var child = children[i];
+                    if (string.IsNullOrEmpty(child.Name) || child.Name[0] == '.')
+                    {
+                        continue;
+                    }
+
+                    if (soleEntry.HasValue)
+                    {
+                        // 2+ non-hidden entries: stop descending.
+                        return;
+                    }
+
+                    soleEntry = child;
+                }
+
+                if (!soleEntry.HasValue ||
+                    !soleEntry.Value.IsDirectory ||
+                    soleEntry.Value.IsReparsePoint ||
+                    soleEntry.Value.Name.IndexOfAny(new[] { '\0', '\r', '\n' }) >= 0)
+                {
+                    return;
+                }
+
+                string nextDir = Path.Combine(current, soleEntry.Value.Name);
+                if (!visited.Add(nextDir))
+                {
+                    return;
+                }
+
+                prefixBuilder.Append(soleEntry.Value.Name);
+                prefixBuilder.Append(dirSeparator);
+                current = nextDir;
+            }
         }
 
         private static string[] ExtractNames(AutoCaseDirEntry[] entries)
